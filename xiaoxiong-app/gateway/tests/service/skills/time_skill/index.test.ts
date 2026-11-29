@@ -1,6 +1,15 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { SkillContext } from '../../../../src/service/skills/types'
 import { timeSkill, _detectTimeCommandKind } from '../../../../src/service/skills/time_skill/index'
+import { clockI18n } from '../../../../src/service/skills/time_skill/i18n'
+
+/** 时间相关测试一律固定时钟，避免"整点/非整点""真实日期漂移"导致 flaky。
+ *  只 fake Date，不动 timer，确保 async 流程照常。Asia/Shanghai(UTC+8)：20:07→12:07Z。 */
+function fixClock(utcIso: string): void {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(utcIso))
+}
+afterEach(() => vi.useRealTimers())
 
 function makeCtx(): { ctx: SkillContext; spoken: string[] } {
   const spoken: string[] = []
@@ -36,17 +45,40 @@ describe('time skill：意图识别（原 control/timeControl.ts）', () => {
   })
 })
 
+describe('clockI18n.now：时分格式（纯函数，不经 Date/Intl）', () => {
+  it('中文：非整点 点X分 / 整点 点整', () => {
+    expect(clockI18n['zh-CN'].now(20, 7)).toBe('现在是20点7分。')
+    expect(clockI18n['zh-CN'].now(20, 0)).toBe('现在是20点整。')
+  })
+  it('英文：非整点 HH:MM / 整点 o’clock', () => {
+    expect(clockI18n.en.now(20, 7)).toBe('It\'s 20:07.')
+    expect(clockI18n.en.now(20, 0)).toBe('It\'s 20 o\'clock.')
+  })
+})
+
 describe('time skill：onDirectCommand 执行', () => {
-  it('时间意图被消费并口播时:分', async () => {
+  it('非整点口播 点X分（固定 20:07）', async () => {
+    fixClock('2026-11-29T12:07:00Z') // Asia/Shanghai 20:07
     const { ctx, spoken } = makeCtx()
     const skill = timeSkill.create(ctx)
     const r = await skill.onDirectCommand?.('现在几点')
     expect(r?.consumed).toBe(true)
     expect(spoken).toHaveLength(1)
-    expect(spoken[0]).toMatch(/\d{1,2}点\d{1,2}分/)
+    expect(spoken[0]).toBe('现在是20点7分。')
+  })
+
+  it('整点口播 点整（固定 20:00）—— 非整点断言不能覆盖的分支', async () => {
+    fixClock('2026-11-29T12:00:00Z') // Asia/Shanghai 20:00 整点
+    const { ctx, spoken } = makeCtx()
+    const skill = timeSkill.create(ctx)
+    const r = await skill.onDirectCommand?.('现在几点')
+    expect(r?.consumed).toBe(true)
+    expect(spoken).toHaveLength(1)
+    expect(spoken[0]).toBe('现在是20点整。')
   })
 
   it('日期意图口播含 年月日/星期/农历（不依赖 Intl 中文 locale）', async () => {
+    fixClock('2026-11-29T12:07:00Z') // 固定日期，避免真实日期漂移让农历/星期断言 flaky
     const { ctx, spoken } = makeCtx()
     const skill = timeSkill.create(ctx)
     const r = await skill.onDirectCommand?.('今天星期几')
