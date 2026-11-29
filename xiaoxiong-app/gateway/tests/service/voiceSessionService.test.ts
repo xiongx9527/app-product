@@ -724,7 +724,7 @@ describe('音乐控制直连命令：我说卡片与口播文案', () => {
     expect(h.events.some((e) => e.type === 'media.play')).toBe(true)
     // 直连绕开 LLM：不应调用 agent
     expect(h.agentCalls()).toBe(0)
-    expect(texts(h)).toContain('正在为你播放')
+    expect(texts(h)).toContain('正在准备为你播放')
   })
 
   /** 两份结构化商品（第二份缺 image，验证换源/字段缺失容忍） */
@@ -2004,7 +2004,7 @@ describe('点歌信息不足：候选列表 + 语音选择', () => {
     await sleep(30)
 
     expect(h.events.some((e) => e.type === 'media.play')).toBe(true)
-    expect(texts(h)).toContain('正在为你播放')
+    expect(texts(h)).toContain('正在准备为你播放')
   })
 
   it('歌手+歌名齐全：不走列表，直接播', async () => {
@@ -3319,7 +3319,7 @@ describe('百科查询直连（绕开 LLM，助手框显示 + 播报）', () => 
     expect(queried).toBe('李存勖')
     expect(audioText).toContain('五代后唐开国皇帝')
     // 助手框只显示简短播报确认，不显示百科全文（全文进字幕面板逐句展示）
-    expect(texts(h)).toContain('正在为你播报')
+    expect(texts(h)).toContain('正在准备为你播放')
     expect(texts(h)).not.toContain('五代后唐开国皇帝')
     const plays = h.events.filter((e) => e.type === 'media.play') as Array<{ url: string; title: string; cover?: string; source?: string }>
     expect(plays.length).toBe(1)
@@ -3580,7 +3580,7 @@ describe('诗词朗读直连（背诵/朗诵，绕开 LLM）', () => {
     await sleep(30)
 
     expect(queried).toBe('岳阳楼记')
-    expect(texts(h)).toContain('正在为你朗读')
+    expect(texts(h)).toContain('正在准备为你播放')
     expect(texts(h)).not.toContain('庆历四年春')
     const plays = h.events.filter((e) => e.type === 'media.play') as Array<{ url: string; source?: string }>
     expect(plays.length).toBe(1)
