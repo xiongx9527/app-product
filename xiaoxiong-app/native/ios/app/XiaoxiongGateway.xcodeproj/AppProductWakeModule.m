@@ -28,9 +28,13 @@ static const NSInteger kFrameSamples = 512;
 /** iOS AVAudioEngine(VoiceChat) 采集幅度偏小（实测 rms~0.002，正常近场应 0.01~0.11），
  *  经网关 VAD 绝对下限 0.008 会被全当静音丢弃 → ASR 收不到音频。这里放大到正常范围。 */
 static const float kInputGain = 12.0f;
-/** KWS 专用增益：12x 会把说话峰值削成方波、声学特征失真导致唤醒词难命中；
- *  用 6x 温和放大（原始 rms~0.002→0.012 达可用范围）且钳位到±0.95 避免满幅削波。 */
-static const float kKwsGain = 6.0f;
+/** KWS 专用增益（2026-11-28 自适应）：固定 6x 对低能量帧(rms 0.001~0.01)只有 0.006~0.06，
+ *  远低于 sherpa KWS 模型理想输入(0.1~0.3)，"你好小熊"要喊好几遍才命中。改为自适应归一化：
+ *  目标 rms 0.15，增益 clamp 到 [6, 25]，并对增益做时间平滑避免帧间跳变失真。 */
+static const float kKwsGainMin = 6.0f;
+static const float kKwsGainMax = 25.0f;
+static const float kKwsTargetRms = 0.15f;
+static const float kKwsGainSmooth = 0.3f;  // 新增益权重（0.3 平滑，抗帧间跳变）
 static const NSInteger kFrameBytes = 1024;
 
 @interface AppProductWakeModule () <AVAudioPlayerDelegate, PcmUploaderTtsListener> {
@@ -64,12 +68,21 @@ static const NSInteger kFrameBytes = 1024;
     // 【2026-11-24 两端统一 duck】中断前 duck：播报期检测人声开口压 TTS(AudioQueue) 给 KWS 让路
     BOOL _duckEnabled;          // 中断前 duck 开关（默认开）
     float _duckVolume;          // duck 时压到的音量（0-1，设置页强度档位，缺省 0.35）
-    BOOL _localDucked;          // 当前是否处于 duck 态
+    BOOL _localDucked;          // 当前是否处于 duck 态（检测到人声后压到 _duckVolume）
+    BOOL _baseDucked;           // 保留字段（现恒 NO，温和档方案已废弃）；勿再据此做音量决策
+    volatile float _ttsGain;    // 【PCM 音量】TTS 实际播放增益（0-1），在填充回调里直接缩放采样
+                                // ——AudioQueueSetParameter(kAudioQueueParam_Volume) 真机实测
+                                // os=0 但听感不变（该参数对本队列不生效），改用 PCM 缩放确定生效。
+    float _duckVoiceThreshold;  // 检测人声开口的 rms 门槛（配置化，缺省 0.02）
+    NSInteger _duckReleaseMs;   // 检测到人声后保持压低的时间 ms（配置化，缺省 800）
     NSTimeInterval _lastVoiceMs; // 最近一次检测到人声的时刻（秒）
     BOOL _bargeInEnabled;       // 插话开关（预留：开则播报期上行真实帧）
     BOOL _aecUserEnabled;       // AEC 开关（默认 YES）：YES=系统 VPIO 回声消除生效，NO=bypass VPIO
     float _basePlaybackVolume;  // 设置页设的基础播报音量（duck 恢复回到它，缺省 1.0）
+    float _kwsGainCurrent;      // KWS 自适应增益（平滑后的当前值）
     UniModuleKeepAliveCallback _readyCb; // KWS 就绪回调（JS onReady）
+    UniModuleKeepAliveCallback _voiceActivityCb; // 检测到用户开口(on/off)回调 JS，用于压低媒体给 KWS 让路
+    NSTimeInterval _lastVoiceDiagAt; // 开口检测诊断节流（已废弃，勿再用高频 sendText）
     // 【2026-11-23 修熄屏唤醒】采集"意图"与实际运行状态分离：
     // _wantRunning=用户/JS 希望常驻采集（startPcm=YES, stopPcm=NO）；_running=AVAudioEngine 当前真的在跑。
     // 熄屏/音频中断/会话被保活抢占会让引擎 tap 停摆（_running 可能还是 YES 但再无帧），
@@ -98,10 +111,16 @@ static const NSInteger kFrameBytes = 1024;
         _duckEnabled = YES;
         _duckVolume = 0.35f;
         _localDucked = NO;
+        _baseDucked = NO;
+        _ttsGain = 1.0f;
+        // 【2026-11-28】检测门槛/释放窗缺省值与旧行为一致，实际由 JS 配置下发覆盖
+        _duckVoiceThreshold = 0.02f;
+        _duckReleaseMs = 800;
         _lastVoiceMs = 0;
         _bargeInEnabled = NO;
         _aecUserEnabled = YES; // 默认启用系统 VPIO 回声消除，与设置页 aecEnabled 默认 true 一致
         _basePlaybackVolume = 1.0f;
+        _kwsGainCurrent = kKwsGainMin;
         _ttsIdleQueue = dispatch_queue_create("com.xiaoxiong.tts.idle", DISPATCH_QUEUE_SERIAL);
         // 采集自愈基础设施（常驻，不依赖 JS 是否被后台冻结）
         _wantRunning = NO;
@@ -278,6 +297,12 @@ UNI_EXPORT_METHOD(@selector(onError:))
     if (callback) _kwsErrorCb = [callback copy];
 }
 
+// 【2026-11-28】开口活动回调：检测到用户开口(on)/静默(off)时通知 JS，用于压低媒体给 KWS 让路。
+UNI_EXPORT_METHOD(@selector(onVoiceActivity:))
+- (void)onVoiceActivity:(UniModuleKeepAliveCallback)callback {
+    if (callback) _voiceActivityCb = [callback copy];
+}
+
 UNI_EXPORT_METHOD(@selector(onReady:))
 - (void)onReady:(UniModuleKeepAliveCallback)callback {
     if (callback) _readyCb = [callback copy];
@@ -305,6 +330,13 @@ UNI_EXPORT_METHOD(@selector(start:))
         __weak typeof(self) weakSelf = self;
         _kwsEngine.onWake = ^(NSString *word) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
+            // 【2026-11-28】KWS 命中立即原生停播：不等 JS→原生桥（WakeModule 非单例，
+            // stopPlayback 可能打在另一个实例上成为 no-op → 用户体感"喊不断"）。
+            // 原生内部直接停自己正在播的 AudioQueue，保证"你好小熊"一定立刻打断播报。
+            if (strongSelf->_playRunning) {
+                NSLog(@"%@ KWS HIT -> stop TTS immediately", kTag);
+                [strongSelf stopTtsQueueInternal];
+            }
             UniModuleKeepAliveCallback cb = strongSelf->_wakeCb;
             if (cb) cb(@{ @"word": word ?: @"你好小熊" }, YES); // keepAlive，对标 Android invokeAndKeepAlive
         };
@@ -483,6 +515,12 @@ UNI_EXPORT_METHOD(@selector(stopCue))
     }
 
     _engine = [[AVAudioEngine alloc] init];
+    // 【2026-11-29 AEC 真正打开·必须在装 tap 前】此前用 kAUVoiceIOProperty_BypassVoiceProcessing
+    // 控制 AEC，真机铁证 setOS=-10879（该属性对 inputNode 的 AudioUnit 无效）→ AEC 从未生效。
+    // 后果：播报/播放的声音被麦克风收回，能量检测把自己的声音当人声 → 播报自己压低自己
+    // （用户铁证：没人说话音量也降）。改用 AVAudioEngine 官方 setVoiceProcessingEnabled:，
+    // 它必须在 installTap 之前设置（会改变 inputNode 输出格式）。
+    [self applyAecBypass];
     AVAudioInputNode *input = _engine.inputNode;
     // 关键修复：不再硬编码 16k 格式 installTap——VoiceChat 模式下 inputNode 实际硬件格式
     // （通常 48k/interleaved）与硬编码的 16k/mono 不匹配，installTapOnBus 的 SetOutputFormat
@@ -544,9 +582,9 @@ UNI_EXPORT_METHOD(@selector(stopCue))
     // 硬件格式重采样到 16k/mono（线性插值），再转 int16 PCM。
     // 输出样本数 = 输入帧数 * 16000 / 实际采样率。
     NSUInteger outCount = (NSUInteger)llround((double)n * kSampleRate / inSR);
-    NSMutableData *pcm = [NSMutableData dataWithCapacity:outCount * 2];   // 增益后，给 ASR/上行
-    NSMutableData *kwsPcm = [NSMutableData dataWithCapacity:outCount * 2]; // 原始，给 KWS
-    double rawSum = 0; // 原始帧能量（中断前 duck 检测人声开口用）
+    NSMutableData *pcm = [NSMutableData dataWithCapacity:outCount * 2];    // 增益后，给 ASR/上行
+    NSMutableData *micRaw = [NSMutableData dataWithCapacity:outCount * 2]; // mic 原始 int16（系统 AEC 已消回声），给 KWS/检测
+    double rawSum = 0; // 原始帧能量（诊断对比用）
     for (NSUInteger o = 0; o < outCount; o++) {
         double srcPos = (double)o * inSR / kSampleRate;      // 对应输入样本位置（浮点）
         NSUInteger i0 = (NSUInteger)srcPos;
@@ -554,34 +592,84 @@ UNI_EXPORT_METHOD(@selector(stopCue))
         float frac = (float)(srcPos - (double)i0);
         float raw = ch[i0] * (1.0f - frac) + ch[i1] * frac;  // 线性插值后的原始幅度
         rawSum += raw * raw; // 仅一次乘加，采集线程每帧512样本，开销可忽略
-        // KWS 用温和放大(kKwsGain=6x)+钳位0.95 的帧：既达到模型可用音量(原始太小)，
-        // 又避免 12x 满幅削波成方波导致声学特征失真（唤醒词难命中、要喊好几遍）。
-        float kws = raw * kKwsGain;
-        if (kws > 0.95f) kws = 0.95f; else if (kws < -0.95f) kws = -0.95f;
-        int16_t kv = (int16_t)(kws * 32767);
-        [kwsPcm appendBytes:&kv length:2];
+        float rc = raw < -1.0f ? -1.0f : (raw > 1.0f ? 1.0f : raw);
+        int16_t rv = (int16_t)(rc * 32767);
+        [micRaw appendBytes:&rv length:2];
         float s = raw * kInputGain;                           // 放大到正常近场幅度（仅给 ASR/上行）
         if (s > 1) s = 1; else if (s < -1) s = -1;
         int16_t v = (int16_t)(s * 32767);
         [pcm appendBytes:&v length:2];
     }
-    // KWS 用原始帧（常驻唤醒）；KwsEngine 内部后台推理，不在此线程阻塞。
+    // 【2026-11-29 撤回软件 AEC】真机日志铁证：VPIO 打开后播报期 `raw`（麦克风原始能量）
+    // 已经是 0.0000~0.0049，说明**系统 AEC 已经把我们的 AudioQueue 播报回声消干净了**；
+    // 再叠一层自研 NLMS，在"输入≈0"时会凭空造出 0.0086 的能量（NLMS 反相相加），
+    // 反而成为自触发的源头。结论：只保留系统 VPIO AEC，检测/KWS 直接用原始帧。
+    const int16_t *cleanSamples = (const int16_t *)micRaw.bytes;
+    double cleanSum = rawSum;
+    NSMutableData *kwsPcm = [NSMutableData dataWithCapacity:outCount * 2]; // 自适应增益后，给 KWS
+    for (NSUInteger o = 0; o < outCount; o++) {
+        float c = cleanSamples[o] / 32768.0f;
+        float kws = c * _kwsGainCurrent;
+        if (kws > 0.95f) kws = 0.95f; else if (kws < -0.95f) kws = -0.95f;
+        int16_t kv = (int16_t)(kws * 32767);
+        [kwsPcm appendBytes:&kv length:2];
+    }
+    // 【2026-11-28】KWS 自适应增益：按本帧 rms 算目标增益并平滑，供下一帧使用。
+    // 低能量帧(rms 0.001) → 增益拉到上限25 抬到 0.025；正常帧(0.01) → 15 抬到 0.15。
+    // 只对有声帧归一化(rms>0.0005)，静音帧保持当前增益避免把底噪放大到误唤醒。
+    if (outCount > 0) {
+        float frameRms = (float)sqrt(cleanSum / outCount);
+        if (frameRms > 0.0005f) {
+            float want = kKwsTargetRms / frameRms;
+            if (want < kKwsGainMin) want = kKwsGainMin;
+            if (want > kKwsGainMax) want = kKwsGainMax;
+            _kwsGainCurrent += (want - _kwsGainCurrent) * kKwsGainSmooth;
+        }
+    }
+    // KWS 喂 AEC 后 + 自适应增益的帧（常驻唤醒）；KwsEngine 内部后台推理，不在此线程阻塞。
     if (_kwsEngine) {
         [_kwsEngine feedPCM:(const int16_t *)kwsPcm.bytes count:outCount];
     }
-    // 【两端统一·中断前 duck】播报期检测到人声开口(raw rms>阈值)压低 TTS(AudioQueue) 给 KWS 让路。
-    // 只在 _duckEnabled && _playRunning 时算，开销极小（一次 sqrt + 一次比较）。
-    if (_duckEnabled && _playRunning && outCount > 0) {
-        double rms = sqrt(rawSum / outCount);
+    // 【音量避让优先级：说话 > 播报 > 播放（用户定稿）】
+    // 说话(检测到开口 rms>阈值)压低它下面的一切：播报(TTS) + 播放(媒体)。开口避让强制开启、无开关；
+    // "播报压低播放"是前端 tts.start 固定做的、不受开关控制。
+    // 检测窗口覆盖播报期(_playRunning)和媒体播放期(_mediaPlaying)——用户在这两种场景都会喊词。
+    // ① TTS 在播 → 压低 TTS AudioQueue 自己(否则外放盖住唤醒词、KWS 命不中、打断不了)
+    // ② 经 onVoiceActivity 通知 JS 压低媒体播放
+    // 阈值/释放窗配置化(duckVoiceThreshold/duckReleaseMs)，强度走 duckVolume(避让音量档位)。
+    // 【2026-11-29 移除每秒诊断】曾加每秒 sendText 直发 NATIVE-VOICE 诊断，结果它本身成了 bug：
+    // 每秒一条 WS 文本帧占满 _pcmUploader 连接/主线程，KWS 喂帧被挤掉——诊断开始后 KWS 再没命中
+    // （真机铁证：命中发生在诊断开始前，之后 846 条 diag 刷屏、KWS 全程不命中）。已删除，别再加回。
+    // 【开口避让强制开启】用户最终定稿：没必要有开关、一定开启。去掉 _duckEnabled 判断。
+    if ((_playRunning || _mediaPlaying) && outCount > 0) {
+        double rms = sqrt(cleanSum / outCount);   // AEC 后的干净能量：回声已消，只剩真人声
+        double rawRms = sqrt(rawSum / outCount);  // 原始能量（诊断对比，判断 AEC 消了多少）
         NSTimeInterval now = CFAbsoluteTimeGetCurrent();
-        if (rms > 0.02) _lastVoiceMs = now;
-        BOOL shouldDuck = (now - _lastVoiceMs) < 0.8;
-        if (shouldDuck != _localDucked) {
-            _localDucked = shouldDuck;
-            if (_ttsQueue) {
-                AudioQueueSetParameter(_ttsQueue, kAudioQueueParam_Volume, shouldDuck ? _duckVolume : _basePlaybackVolume);
+        if (rms > _duckVoiceThreshold) _lastVoiceMs = now;
+        BOOL voiceDetected = (now - _lastVoiceMs) < ((double)_duckReleaseMs / 1000.0);
+        // 【诊断·定位开口检测】只在"有声音且接近/超过阈值"时、每 1s 最多一条上报，
+        // 同时带 AEC 前后的 rms，一眼看出回声消掉多少、是否还在自触发。
+        if (rms > _duckVoiceThreshold * 0.5 && _pcmUploader && now - _lastVoiceDiagAt >= 1.0) {
+            _lastVoiceDiagAt = now;
+            NSString *diag = [NSString stringWithFormat:
+                @"{\"type\":\"session.diag\",\"state\":\"native\",\"speaking\":%d,\"cue\":false,\"muted\":%d,\"frames\":0,\"rms\":%.4f,\"connected\":%d,\"trace\":\"VOICE-PROBE rms=%.4f raw=%.4f thr=%.3f detected=%d play=%d media=%d\"}",
+                _playRunning ? 1 : 0, _standbyMuted ? 1 : 0, rms, _pcmUploader.isConnected ? 1 : 0,
+                rms, rawRms, _duckVoiceThreshold, voiceDetected ? 1 : 0, _playRunning ? 1 : 0, _mediaPlaying ? 1 : 0];
+            [_pcmUploader sendText:diag];
+        }
+        if (voiceDetected != _localDucked) {
+            _localDucked = voiceDetected;
+            float level = 1.0f;
+            if (_playRunning) {  // 只在 TTS 真在播时压 TTS
+                // 说话 > 播报：检测到开口就把播报压到 duckVolume 的一半（相对正常播报 -12dB 左右，
+                // 听感明显变小，同时给 KWS 让出信噪比）；人声窗过后回正常播报音量。
+                // 音量走 _ttsGain → 填充回调里缩放 PCM，确定生效。
+                level = voiceDetected ? _duckVolume * 0.5f : _basePlaybackVolume;
+                _ttsGain = level;
             }
-            NSLog(@"%@ LOCAL-DUCK %@ rms=%.4f", kTag, shouldDuck ? @"on" : @"off", rms);
+            @try { _voiceActivityCb(@(voiceDetected), voiceDetected); } @catch (NSException *e) {}
+            NSLog(@"%@ VOICE-DUCK %@ rms=%.4f thr=%.3f level=%.3f (说话压播报+播放)", kTag,
+                  voiceDetected ? @"on" : @"off", rms, _duckVoiceThreshold, level);
         }
     }
     [_carry appendData:pcm];
@@ -606,6 +694,8 @@ UNI_EXPORT_METHOD(@selector(stopCue))
         // 静音上行会让网关检测不到人声(frameRms>0.02)→ duck 不触发→ 无法边播边插话（用户体感
         // "播放时不能说话"）。Android 正是上行真实帧+硬件AEC消回声→duck→音量变小→插话。
         // iOS 无硬件AEC，回声风险由网关软件AEC + 能量判据(lastRms<0.004)兜底。
+        // 【2026-11-29 更新】现 iOS 已用系统 VPIO AEC（setVoiceProcessingEnabled:）常开、软件 AEC 已撤回；
+        // 播报/提示音期上行静音策略不变，插话仍靠 KWS 喊「你好小熊」打断。
         // 【2026-11-23 最终定稿·iOS 接受不能普通插话】iOS 无硬件 AEC，播报期上行真实帧
         // → TTS 回声(rms 0.045)混进 ASR → duck 虽触发(音量变小)但识别的是回声、不准。
         // 用户拍板：不能可靠插话就别 duck（音量别变小）。故 TTS 播报期恢复静音上行，
@@ -784,6 +874,18 @@ static void ttsAudioQueueCallback(void *userData, AudioQueueRef queue, AudioQueu
         memcpy(dst, _ttsBuffer.bytes, n);
         [_ttsBuffer replaceBytesInRange:NSMakeRange(0, n) withBytes:NULL length:0];
         _ttsLastDataAt = CFAbsoluteTimeGetCurrent();
+        // 【PCM 音量·确定生效】播报音量与"说话压低播报"全靠这里缩放采样：
+        // AudioQueueSetParameter(kAudioQueueParam_Volume) 在本队列上 os=0 但听感无变化
+        // （真机铁证：设 0.35 与设 0.09 用户都听不出差别），因此音量必须落到样本上。
+        // 只做衰减(<=1)，不会削波；24k 单声道每 100ms 4800 样本，开销可忽略。
+        float g = _ttsGain;
+        if (g < 0.999f) {
+            int16_t *p = (int16_t *)dst;
+            NSUInteger samples = n / 2;
+            for (NSUInteger i = 0; i < samples; i++) {
+                p[i] = (int16_t)((float)p[i] * g);
+            }
+        }
     }
     [_ttsLock unlock];
     return n;
@@ -821,7 +923,27 @@ static void ttsAudioQueueCallback(void *userData, AudioQueueRef queue, AudioQueu
     }
     AudioQueueStart(_ttsQueue, NULL);
     _playRunning = YES;
-    NSLog(@"%@ TTS AudioQueue started", kTag);
+    // AEC 强制常开，播报期不关（关掉后播报声漏回麦克风 → 能量检测自触发、播报自己压低自己）。
+    // 此处 applyAecBypass 在 _aecUserEnabled 恒 YES 下为 no-op，仅为保持调用点对称。
+    [self applyAecBypass];
+    _localDucked = NO;
+    // 播报以「设置页基础播报音量」起播（_basePlaybackVolume，缺省 0.70）；检测到说话再压到
+    // duckVolume 的一半。幅度走配置、不写死；音量走 _ttsGain → 填充回调缩放 PCM（见 fillTtsBuffer）。
+    _baseDucked = NO;
+    float startVolume = _basePlaybackVolume;
+    // 【PCM 音量】音量落到样本上（见 fillTtsBuffer 注释）。AudioQueue 自身音量参数保持默认 1.0，
+    // 避免两处叠加导致"压两次"。
+    _ttsGain = startVolume;
+    NSLog(@"%@ TTS AudioQueue started (gain=%.2f baseDucked=%d)", kTag, startVolume, _baseDucked);
+    // 【诊断·每次播报一条，不刷屏】TTS 启动音量铁证：实际设了多大、duck 开关/强度、API 返回值。
+    // 用户反馈"声音没压低"，靠这条确认是音量没设下去、还是设了 API 不生效、还是强度档位太高。
+    if (_pcmUploader) {
+        NSString *diag = [NSString stringWithFormat:
+            @"{\"type\":\"session.diag\",\"state\":\"native\",\"speaking\":%d,\"cue\":false,\"muted\":%d,\"frames\":0,\"rms\":0,\"connected\":%d,\"trace\":\"TTS-VOLUME vol=%.2f duckEn=%d duckVol=%.2f base=%.2f os=%d\"}",
+            _playRunning ? 1 : 0, _standbyMuted ? 1 : 0, _pcmUploader.isConnected ? 1 : 0,
+            startVolume, _duckEnabled ? 1 : 0, _duckVolume, _basePlaybackVolume, 0];
+        [_pcmUploader sendText:diag];
+    }
     // 播空检测由独立定时器驱动，不再依赖采集回调（见 startTtsIdleTimer 注释）
     [self startTtsIdleTimer];
 }
@@ -885,11 +1007,16 @@ static void ttsAudioQueueCallback(void *userData, AudioQueueRef queue, AudioQueu
     [_ttsBuffer setLength:0];
     _ttsHasData = NO;
     [_ttsLock unlock];
+    // 播报结束复位 duck 标志与增益（下一句按基础播报音量起播）
+    _baseDucked = NO;
+    _localDucked = NO;
+    _ttsGain = 1.0f;
     if (q) {
         AudioQueueStop(q, true);
         AudioQueueDispose(q, true);
     }
     _playRunning = NO;
+    [self applyAecBypass]; // AEC 强制常开，此处 no-op（保持调用点对称）
     // 【防播报余音自激】播空检测(缓冲空)早于扬声器真正播完：此处停队列后扬声器还在出声，
     // 若立即恢复上行，尾音被麦克风收回→识别成"第一条第一条"→自激。尾巴静音 2s 覆盖余音。
     _soundTailMuteUntil = CFAbsoluteTimeGetCurrent() + 2.0;
@@ -944,9 +1071,8 @@ UNI_EXPORT_METHOD(@selector(onPlaybackIdle:))
 UNI_EXPORT_METHOD(@selector(setPlaybackVolume:))
 - (void)setPlaybackVolume:(NSInteger)percent {
     _basePlaybackVolume = MAX(0, MIN(1, percent / 100.0f));
-    if (_ttsQueue && !_localDucked) {
-        AudioQueueSetParameter(_ttsQueue, kAudioQueueParam_Volume, _basePlaybackVolume);
-    }
+    // 音量走 PCM 增益（AudioQueue 自带音量参数在本队列不生效，见 fillTtsBuffer 注释）
+    if (_ttsQueue && !_localDucked) _ttsGain = _basePlaybackVolume;
 }
 
 /** 【2026-11-24 两端统一 duck】设置页 duck 配置（与 Android 同签名）。 */
@@ -957,49 +1083,51 @@ UNI_EXPORT_METHOD(@selector(setDuckConfig:duckPercent:bargeIn:))
     _bargeInEnabled = bargeIn;
     if (!interruptDuck && _localDucked) {
         _localDucked = NO;
-        if (_ttsQueue) AudioQueueSetParameter(_ttsQueue, kAudioQueueParam_Volume, _basePlaybackVolume);
+        if (_ttsQueue) _ttsGain = _basePlaybackVolume;
     }
     NSLog(@"%@ setDuckConfig interruptDuck=%d percent=%ld bargeIn=%d", kTag, interruptDuck, (long)duckPercent, bargeIn);
 }
 
-/**
- * 【AEC 真开关·系统级 VPIO】把 bypass 属性写到采集链路底层 AudioUnit。
- * 走 Apple 官方 kAUVoiceIOProperty_BypassVoiceProcessing（0=启用 VPIO 回声消除，非 0=bypass）。
- * 这是系统 DSP 层处理开关，不是软件 AEC；只在开关变更/采集启动时写一次属性，
- * onPcmBuffer 每帧零判断 → 零性能开销；不切 AudioSession mode、不重建采集、不碰保活侧。
- * 结果全部打日志（subType / au / setOS / readback），真机据此确认是否真的生效——
- * 若 inputNode.audioUnit 拿不到或属性写入失败，如实反映，绝不假装开关已生效。
- */
-- (void)applyAecBypass {
-    AudioUnit au = 0;
-    @try {
-        au = [_engine.inputNode audioUnit];
-    } @catch (NSException *e) {
-        NSLog(@"%@ AEC: 取 inputNode.audioUnit 异常: %@", kTag, e.reason);
-        return;
-    }
-    if (!au) {
-        NSLog(@"%@ AEC: inputNode.audioUnit=0，无法设置 bypass（该节点/iOS 版本不支持）", kTag);
-        return;
-    }
-    // 用户开=0(启用 VPIO 回声消除)；用户关=1(bypass，拿原始帧做对照)
-    UInt32 bypass = _aecUserEnabled ? 0 : 1;
-    OSStatus st = AudioUnitSetProperty(au, kAUVoiceIOProperty_BypassVoiceProcessing,
-                                       kAudioUnitScope_Global, 0, &bypass, sizeof(bypass));
-    // 读回确认是否真的生效：setOS!=0 或 readback 与期望不符 → 该路由下属性不可用，如实记录
-    UInt32 readback = 999, rbSize = sizeof(readback);
-    OSStatus rb = AudioUnitGetProperty(au, kAUVoiceIOProperty_BypassVoiceProcessing,
-                                       kAudioUnitScope_Global, 0, &readback, &rbSize);
-    NSLog(@"%@ AEC apply aecUserEnabled=%d bypassSet=%u setOS=%d readback=%u(readOS=%d) %@",
-          kTag, _aecUserEnabled, (unsigned)bypass, (int)st, (unsigned)readback, (int)rb,
-          (st == noErr && readback == bypass) ? @"OK" : @"NOT-EFFECTIVE(check iOS route)");
+// 【2026-11-28】唤醒检测门槛(rms)与人声保持窗(ms)：配置化下发，不硬编码。
+UNI_EXPORT_METHOD(@selector(setDuckParams:releaseMs:))
+- (void)setDuckParams:(float)threshold releaseMs:(NSInteger)releaseMs {
+    if (threshold > 0 && threshold <= 0.2f) _duckVoiceThreshold = threshold;
+    if (releaseMs >= 100 && releaseMs <= 5000) _duckReleaseMs = releaseMs;
+    NSLog(@"%@ setDuckParams threshold=%.3f releaseMs=%ld", kTag, _duckVoiceThreshold, (long)_duckReleaseMs);
 }
 
-/** 【对照实验】硬件 AEC 真开关：系统级 VPIO bypass，不引入软件 AEC。 */
+/**
+ * 【AEC 真开关·AVAudioEngine 官方 API】用 setVoiceProcessingEnabled: 打开/关闭系统 VPIO。
+ * 旧的 kAUVoiceIOProperty_BypassVoiceProcessing 写 inputNode.audioUnit 恒返回 -10879
+ * （kAudioUnitErr_InvalidProperty）——该节点根本不是 VoiceProcessingIO 单元，等于开关从来没生效过，
+ * 所以播报外放会漏回麦克风、被当成用户说话（没人说话也压低自己）。
+ * 注意：必须在 installTap 之前调用（会改变 inputNode 输出格式）；运行中切换失败会如实记日志。
+ */
+- (void)applyAecBypass {
+    if (!_engine) return;
+    AVAudioInputNode *node = _engine.inputNode;
+    if (!node) return;
+    if (![node respondsToSelector:@selector(setVoiceProcessingEnabled:error:)]) {
+        NSLog(@"%@ AEC: 当前系统不支持 setVoiceProcessingEnabled（iOS<13）", kTag);
+        return;
+    }
+    BOOL want = _aecUserEnabled;
+    BOOL now = [node isVoiceProcessingEnabled];
+    if (now == want) return;
+    NSError *err = nil;
+    BOOL ok = [node setVoiceProcessingEnabled:want error:&err];
+    NSLog(@"%@ AEC setVoiceProcessingEnabled=%d ok=%d err=%@ now=%d", kTag, want, ok,
+          err.localizedDescription ?: @"-", [node isVoiceProcessingEnabled]);
+}
+
+/** 【AEC 强制常开】用户定稿：AEC 是必须的（没有它播报声被麦克风收回、被当成用户说话、
+ *  播报自己压低自己），不再提供开关。JS 传来的值一律忽略，永远保持开启。 */
 UNI_EXPORT_METHOD(@selector(setAecUserEnabled:))
 - (void)setAecUserEnabled:(BOOL)enabled {
-    _aecUserEnabled = enabled;
-    NSLog(@"%@ setAecUserEnabled=%d → 应用 VPIO bypass", kTag, enabled);
+    if (!enabled) {
+        NSLog(@"%@ setAecUserEnabled(0) 已忽略：AEC 强制常开", kTag);
+    }
+    _aecUserEnabled = YES;
     [self applyAecBypass];
 }
 

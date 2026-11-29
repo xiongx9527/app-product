@@ -11,8 +11,10 @@
 
 #import "KwsEngine.h"
 #import <sherpa-onnx/c-api/c-api.h>
+#import <string.h>
 
 static NSString *const kTag = @"[KwsEngine]";
+
 static const int32_t kSampleRate = 16000;
 static const NSTimeInterval kWakeDebounce = 1.5; // 与 Android KWS_WAKE_DEBOUNCE_MS=1500 一致
 static const NSUInteger kMaxPendingFrames = 16;  // 积压超过则丢最旧，防推理延迟累积
