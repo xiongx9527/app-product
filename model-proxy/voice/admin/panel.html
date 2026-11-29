@@ -1002,6 +1002,9 @@ const I18N = {
     "sec.logDetailHint": "开启后在日志里打印每次请求的方法/路径/请求头/query/body（敏感字段打码、超长截断、大于 64KB 的正文仅记大小），方便排障；关闭可显著降低日志量。",
     "sec.sessionTtl": "会话有效期（天）",
     "sec.sessionTtlHint": "管理后台登录会话的有效期，默认 7 天。修改后对新登录的会话生效；已在线的会话仍按原到期时间。",
+    "sec.mcpGroup": "MCP 配置",
+    "sec.mcpEnabled": "启用 MCP 网关",
+    "sec.mcpEnabledHint": "关闭后 /mcp 对外接口返回 503，不影响管理页配置。",
     "sec.mcpRetryGroup": "MCP 调用重试",
     "sec.a2aGroup": "A2A 中转配置",
     "sec.a2aEnabled": "启用 A2A 中转",
@@ -1670,6 +1673,9 @@ const I18N = {
     "sec.logDetailHint": "When on, logs each request's method/path/headers/query/body (sensitive fields masked, long values truncated, bodies over 64KB record size only) for easier troubleshooting. Turn off to cut log volume.",
     "sec.sessionTtl": "Session lifetime (days)",
     "sec.sessionTtlHint": "Lifetime of admin login sessions, 7 days by default. Changes apply to newly created sessions; already-active sessions keep their original expiry.",
+    "sec.mcpGroup": "MCP config",
+    "sec.mcpEnabled": "Enable MCP gateway",
+    "sec.mcpEnabledHint": "When off, /mcp endpoints return 503; management config is unaffected.",
     "sec.mcpRetryGroup": "MCP call retry",
     "sec.a2aGroup": "A2A relay config",
     "sec.a2aEnabled": "Enable A2A relay",
@@ -2340,7 +2346,8 @@ function wireConfig(){
     const logdEl=document.getElementById('cfg_LOG_REQUEST_DETAIL'); if(logdEl) patch.LOG_REQUEST_DETAIL=logdEl.value;
     const ttlEl=document.getElementById('cfg_ADMIN_SESSION_TTL_DAYS');
     if(ttlEl) patch.ADMIN_SESSION_TTL_DAYS=String(Math.max(1,Math.min(3650,Number(ttlEl.value)||7)));
-    // MCP 上游/其它工具错误重试配置
+    // MCP 网关总开关 + 上游/其它工具错误重试配置
+    const menEl=document.getElementById('cfg_MCP_ENABLED'); if(menEl) patch.MCP_ENABLED=menEl.value;
     const retryEl=document.getElementById('cfg_MCP_RETRY'); if(retryEl) patch.MCP_RETRY=retryEl.value;
     const rtEl=document.getElementById('cfg_MCP_RETRY_TIMES');
     if(rtEl) patch.MCP_RETRY_TIMES=String(Math.max(0,Math.min(5,Number(rtEl.value)||0)));
@@ -3512,8 +3519,15 @@ function renderSecTable(){
       <span class="hint-warn">${t('sec.sessionTtlHint')}</span>
     </div>
     <details class="cfg-group">
-      <summary>${t('sec.mcpRetryGroup')}</summary>
+      <summary>${t('sec.mcpGroup')}</summary>
       <div class="cfg-group-body">
+        <div class="row"><label>${t('sec.mcpEnabled')}</label>
+          <select id="cfg_MCP_ENABLED">
+            <option value="on"${(cfgOrig['MCP_ENABLED']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>
+            <option value="off"${cfgOrig['MCP_ENABLED']==='off'?' selected':''}>${t('sec.off')}</option>
+          </select>
+          <span class="hint-warn">${t('sec.mcpEnabledHint')}</span>
+        </div>
         <div class="row"><label>${t('sec.mcpRetry')}</label>
           <select id="cfg_MCP_RETRY">
             <option value="on"${(cfgOrig['MCP_RETRY']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>

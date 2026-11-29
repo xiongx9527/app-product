@@ -41,6 +41,24 @@ _PARAM_DESC_FALLBACK: dict[str, str] = {
 }
 
 
+def _mcp_enabled() -> bool:
+    """MCP 网关总开关：MCP_ENABLED=off 时 /mcp 对外不可用（不影响管理页配置）。"""
+    try:
+        import openai_voice_server as ovs
+        return str(ovs.config_value("MCP_ENABLED", "on")).strip().lower() not in ("off", "0", "false", "no")
+    except Exception:
+        return True
+
+
+async def _asgi_503(send, message: str = "MCP gateway disabled") -> None:
+    """给 ASGI 直接回一个 503 JSON（mount 子 app 内无 FastAPI Response 可用）。"""
+    body = json.dumps({"error": message}, ensure_ascii=False).encode()
+    await send({"type": "http.response.start", "status": 503,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
+
+
 def _retry_config() -> tuple[int, float]:
     """读取 MCP 调用重试配置：返回 (重试次数, 退避秒)。
 
@@ -699,6 +717,10 @@ def sse_app():
                 if msg["type"] == "lifespan.shutdown":
                     await ctx.__aexit__(None, None, None)
                     await send({"type": "lifespan.shutdown.complete"})
+                return
+            # 总开关：MCP_ENABLED=off 时对外全部返回 503
+            if scope["type"] == "http" and not _mcp_enabled():
+                await _asgi_503(send)
                 return
             # mount 后 scope["path"] 仍是完整路径（/mcp/sse），root_path 才是 /mcp。
             # 子 app 内部路由按去掉前缀的相对路径匹配，故这里用相对路径判断分发。

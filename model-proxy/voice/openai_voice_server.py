@@ -182,6 +182,7 @@ DEFAULTS = {
     "RATE_LIMIT_ENABLED": "off",     # 限流总开关（紧急逃生）；开时再看每个 key 的开关
     "RATE_LIMIT_BACKEND": "auto",    # auto | memory | redis；auto=配了 REDIS_URL 用 Redis
     "LLM_ENABLED": "auto",
+    "MCP_ENABLED": "on",             # MCP 网关总开关（off 时 /mcp 对外返回 503，不影响管理页）
     "MCP_RETRY": "on",               # MCP 上游/其它工具调用错误重试开关
     "MCP_RETRY_TIMES": "2",          # 额外重试次数（最多调用 3 次）
     "MCP_RETRY_BACKOFF": "0.5",      # 重试间隔基数秒（线性递增）

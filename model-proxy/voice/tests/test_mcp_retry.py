@@ -18,6 +18,9 @@ class McpRetryTest(unittest.TestCase):
         self.assertFalse(mcp_gateway._is_retryable(404))
         self.assertFalse(mcp_gateway._is_retryable(200))
 
+    def test_mcp_enabled(self):
+        self.assertTrue(mcp_gateway._mcp_enabled())
+
     def test_retry_config_defaults(self):
         times, backoff = mcp_gateway._retry_config()
         self.assertGreaterEqual(times, 0)
