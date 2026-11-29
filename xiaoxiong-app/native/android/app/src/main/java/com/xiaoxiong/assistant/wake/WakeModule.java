@@ -79,13 +79,17 @@ public class WakeModule extends UniModule {
     private volatile float duckVolume = DEFAULT_DUCK_VOLUME;
     /** 当前播报音量（0–1），由设置页 setPlaybackVolume 改写；duck 时临时压到 duckVolume。 */
     private volatile float playbackVolume = PLAYBACK_VOLUME;
-    // 温和 duck：播报期检测到人声压低 TTS，静音超时恢复；按时间戳去抖避免刷屏。
-    private static final double LOCAL_DUCK_RMS = 0.02;
-    private static final long LOCAL_DUCK_RELEASE_MS = 800;
+    // 温和 duck：检测到人声压低 TTS，静音超时恢复；按时间戳去抖避免刷屏。
+    // 【2026-11-29 配置化】阈值/保持窗由设置页「打断灵敏度」下发（setDuckParams），不再写死。
+    // 兜底值对齐 iOS high=0.010：配置下发前的极早期窗口若用旧 0.005，播报残留回声会自触发 duck。
+    private volatile double duckVoiceThreshold = 0.010;
+    private volatile long duckReleaseMs = 800;
     private volatile boolean localDucked = false;
     private volatile long lastVoiceMs = 0;
-    /** 设置页开关：播报期温和 duck 是否启用（默认开，可在设置页关掉）。 */
+    /** 开口避让强制开启（用户定稿，无开关）：检测到人声就压低播报/播放。 */
     private volatile boolean duckEnabled = true;
+    /** 媒体（音乐/新闻 InnerAudioContext）是否在播：说话也要压低播放，且播报期静音上行靠它。 */
+    private volatile boolean mediaPlaying = false;
 
     public WakeModule() {
         Log.i(TAG, "WakeModule instantiated");
@@ -123,6 +127,8 @@ public class WakeModule extends UniModule {
     // 【2026-11-24 砍 duck】原生的本地 barge-in duck 相关字段全删（LOCAL_DUCK_RMS /
     // LOCAL_DUCK_RELEASE_MS / localDucked / lastVoiceMs）。插话已砍，播报音量全程稳定。
 
+    // 开口检测结果回调 JS：JS 据此压低媒体音量（说话 > 播报 > 播放）。与 iOS 同签名。
+    private UniJSCallback voiceActivityCb;
     // JS 侧注册的回调；keepAlive 模式可多次调用。
     private UniJSCallback pcmFrameCb;
     private UniJSCallback pcmErrorCb;
@@ -285,10 +291,11 @@ public class WakeModule extends UniModule {
             idleNotified = true;
             lastFrameWriteMs = System.currentTimeMillis();
             playRunning = true;
-            // 播报期关 AEC：真机实锤——TTS 一播放，AEC 双讲抑制把用户插话一起抵消成静音
-            // （非播报期说话 rms 0.1 正常，播报期说话 rms 0.0000）。关掉后回声由网关文本层
-            // resemblesSpoken 过滤，人声能被采进来识别。播完在 stopPlaybackInternal 恢复。
-            setAecEnabled(false);
+            // 【2026-11-29 AEC 强制常开】旧实现播报期 setAecEnabled(false)，本意是躲开 AEC 的
+            // 双讲抑制；但没有 AEC 时播报声直接被麦克风收回，能量检测把自己的播报当人声 →
+            // 播报自己压低自己（iOS 真机铁证，Android 同源问题）。现在 AEC 全程开启，
+            // 回声由 AEC 抵消，人声检测才准。
+            setAecEnabled(true);
             startIdlePolling();
             Log.i(TAG, "AudioTrack started: " + playSampleRate + "Hz/mono/16bit, buf=" + bufSize
                     + ", volume=" + playbackVolume);
@@ -319,22 +326,42 @@ public class WakeModule extends UniModule {
      */
     @UniJSMethod(uiThread = false)
     public void setDuckConfig(boolean interruptDuck, int duckPercent, boolean bargeIn) {
-        duckEnabled = interruptDuck;
+        // 开口避让强制开启（用户定稿，无开关）：interruptDuck 入参忽略，永远生效。
+        duckEnabled = true;
         duckVolume = Math.max(0f, Math.min(1f, duckPercent / 100f));
-        if (!interruptDuck && localDucked) {
-            localDucked = false;
-            applyPlaybackVolume();
-        }
-        Log.i(TAG, "setDuckConfig interruptDuck=" + interruptDuck + " percent=" + duckPercent + " bargeIn=" + bargeIn);
+        Log.i(TAG, "setDuckConfig interruptDuck=" + interruptDuck + "(强制开) percent=" + duckPercent + " bargeIn=" + bargeIn);
     }
 
-    /** 把当前音量应用到 AudioTrack：duck 开着时压到 duckVolume，否则 playbackVolume。
+    /** 【2026-11-29 配置化】开口检测阈值(rms)与人声保持窗(ms)，与 iOS 同签名。
+     *  设置页「打断灵敏度」下发；此前 Android 写死 0.02/800ms，两端行为不一致。 */
+    @UniJSMethod(uiThread = false)
+    public void setDuckParams(double threshold, int releaseMs) {
+        if (threshold > 0 && threshold <= 0.2) duckVoiceThreshold = threshold;
+        if (releaseMs >= 100 && releaseMs <= 5000) duckReleaseMs = releaseMs;
+        Log.i(TAG, "setDuckParams threshold=" + threshold + " releaseMs=" + releaseMs);
+    }
+
+    /** 媒体（音乐/新闻）播放状态：说话要压低播放，播报期静音上行也依赖它。 */
+    @UniJSMethod(uiThread = false)
+    public void setMediaPlaying(boolean on) {
+        mediaPlaying = on;
+        Log.i(TAG, "setMediaPlaying=" + on);
+    }
+
+    /** 开口检测结果回调 JS（JS 据此压低媒体音量），与 iOS 同签名。 */
+    @UniJSMethod(uiThread = false)
+    public void onVoiceActivity(UniJSCallback cb) {
+        voiceActivityCb = cb;
+        Log.i(TAG, "onVoiceActivity registered");
+    }
+
+    /** 把当前音量应用到 AudioTrack：开口时压到 duckVolume 的一半，否则 playbackVolume。
      *  setVolume 与 write/stop/release 同一把锁（AudioTrack 非线程安全）。 */
 
     private void applyPlaybackVolume() {
         synchronized (playLock) {
             if (playTrack == null) return;
-            float v = localDucked ? duckVolume : playbackVolume;
+            float v = localDucked ? duckVolume * 0.5f : playbackVolume;
             try {
                 playTrack.setVolume(v);
             } catch (Throwable ignored) {
@@ -439,11 +466,8 @@ public class WakeModule extends UniModule {
             String path = CUE_ASSET_PREFIX + file;
             AssetFileDescriptor afd = ctx.getAssets().openFd(path);
             cuePlayer = new MediaPlayer();
-            // 提示音播放期间关 AEC：与 TTS 播报同理——AEC 会把同时说话的人声当回声抵消，
-            // 导致「首次启动播 gateway-ready 时喊小熊小熊」KWS 完全收不到（真机：要说好几遍）。
-            // 提示音很短（<2s），关 AEC 不会明显恶化回声；播完在 stopCueInternal 恢复。
+            // 提示音期间保持 AEC 开启（旧实现关掉 → 提示音回声被当人声，同源问题）。
             cueActive = true;
-            setAecEnabled(false);
             cuePlayer.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
             afd.close();
             // STREAM_MUSIC：与音乐同一流，duck 时同为媒体音量；裸 MediaPlayer 主动不调
@@ -614,30 +638,28 @@ public class WakeModule extends UniModule {
     private volatile boolean userAecEnabled = true;
 
     /** 开/关采集端 AEC。aec 可能为 null（设备不支持/采集未启动），静默忽略。
-     *  用户开关是总闸：userAecEnabled=false 全程关；=true 时仍跟随动态策略——
-     *  待唤醒开、播报/提示音关。原因（真机铁证）：TTS/提示音一播，AEC 双讲抑制会把
-     *  用户同时说的话一起抵消成静音，播报期喊「你好小熊」KWS 完全收不到、命中率暴跌。
-     *  所以播报期必须关 AEC 才能让 KWS 听见用户；回声由网关文本层 resemblesSpoken 过滤。 */
-    private void setAecEnabled(boolean enabled) {
+     *  【2026-11-29 强制常开】不再按播报/提示音动态关 AEC：关掉后外放声被麦克风收回，
+     *  能量检测把播报当人声 → 播报自己压低自己（iOS 真机铁证）。参数保留只为兼容调用点。 */
+    private void setAecEnabled(boolean ignored) {
         if (aec == null) return;
-        boolean actual = userAecEnabled && enabled;
         try {
-            boolean cur = aec.getEnabled();
-            if (cur != actual) {
-                aec.setEnabled(actual);
-                Log.i(TAG, "AEC setEnabled: " + actual + " (req=" + enabled + " user=" + userAecEnabled
-                    + " playRunning=" + playRunning + ")");
+            if (!aec.getEnabled()) {
+                aec.setEnabled(true);
+                Log.i(TAG, "AEC enabled (强制常开)");
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable ignoredEx) {
         }
     }
 
-    /** 设置页 AEC 开关：控制采集源上那路 AcousticEchoCanceler 全程开/关（含播报期）。 */
+    /**
+     * 【AEC 强制常开】用户定稿：AEC 是必须的（没有它播报/播放声被麦克风收回、被当成用户说话、
+     * 播报自己压低自己），不再提供开关。参数一律忽略，永远开启。
+     */
     @UniJSMethod(uiThread = false)
-    public void setAecUserEnabled(boolean enabled) {
-        userAecEnabled = enabled;
-        setAecEnabled(enabled);
-        Log.i(TAG, "setAecUserEnabled=" + enabled);
+    public void setAecUserEnabled(boolean ignored) {
+        userAecEnabled = true;
+        setAecEnabled(true);
+        Log.i(TAG, "setAecUserEnabled(强制常开，忽略入参 " + ignored + ")");
     }
 
     // ---- 声学唤醒接口（providers/native.ts 使用）----
@@ -895,15 +917,24 @@ public class WakeModule extends UniModule {
             // 端侧 KWS：每帧喂一份给关键词检测（与 ASR 共用这条 AEC 后的采集）。
             // 播报期的回声已由 AEC 抵消，命中即回调 JS（word），由 handleWakeHit 统一路由/节流。
             feedKws(frame, rms);
-            // 【2026-11-24 两端统一温和 duck】播报期检测到人声(rms>阈值)压低 TTS 到 0.35
-            // 给端侧 KWS 让路，静音 800ms 后恢复。只为 KWS 打断服务（不用于插话——插话已砍）。
-            if (playRunning && duckEnabled) {
-                if (rms > LOCAL_DUCK_RMS) lastVoiceMs = nowMs;
-                boolean shouldDuck = (nowMs - lastVoiceMs) < LOCAL_DUCK_RELEASE_MS;
+            // 【2026-11-29 音量避让：说话 > 播报 > 播放】检测窗口覆盖播报期和媒体播放期
+            // （用户在两种场景都会喊词）。开口时压低播报音量；同时回调 JS 压低媒体音量。
+            // 阈值/保持窗走设置页「打断灵敏度」配置（setDuckParams），不写死。
+            if ((playRunning || mediaPlaying) && duckEnabled) {
+                if (rms > duckVoiceThreshold) lastVoiceMs = nowMs;
+                boolean shouldDuck = (nowMs - lastVoiceMs) < duckReleaseMs;
                 if (shouldDuck != localDucked) {
                     localDucked = shouldDuck;
-                    applyPlaybackVolume();
-                    Log.i(TAG, "LOCAL-DUCK " + (localDucked ? "on" : "off") + " rms=" + String.format("%.4f", rms));
+                    if (playRunning) applyPlaybackVolume();
+                    Log.i(TAG, "VOICE-DUCK " + (localDucked ? "on" : "off") + " rms=" + String.format("%.4f", rms)
+                        + " thr=" + String.format("%.3f", duckVoiceThreshold)
+                        + " play=" + playRunning + " media=" + mediaPlaying);
+                    if (voiceActivityCb != null) {
+                        try {
+                            voiceActivityCb.invokeAndKeepAlive(shouldDuck);
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
             }
             if (count % LOG_EVERY_FRAMES == 0) {
