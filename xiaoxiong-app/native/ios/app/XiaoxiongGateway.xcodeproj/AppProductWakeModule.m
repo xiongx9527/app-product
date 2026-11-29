@@ -659,16 +659,22 @@ UNI_EXPORT_METHOD(@selector(stopCue))
         }
         if (voiceDetected != _localDucked) {
             _localDucked = voiceDetected;
+            // 【2026-11-29 iPad 真机铁证：播报期不再压 TTS 自己】
+            // 旧逻辑：播报期(_playRunning)检测到开口就把 TTS gain 压到 _duckVolume*0.5(≈0.175)。
+            // 但 iPad 上播报声漏进麦克风(rms≈0.058，VPIO 消不干净)，被当成"用户开口" →
+            // 播报一响就把自己压到 0.175(-15dB)长达 2 秒，用户体感"系统音量最大、播报还是很小"。
+            // 真机铁证：全程没人说话，TTS-VOLUME gain=0.70 起播，300ms 后 VOICE-DUCK on level=0.175、
+            // play=1 media=0（只有播报、rms 全是它自己的回声）。
+            // 修复：播报期不再压 TTS，播报恒定满音量；喊词打断播报靠 KWS 独立链路（命中即停播报），
+            // 不依赖压音量。媒体播放期(_mediaPlaying)的说话压低媒体仍走下面 onVoiceActivity 回调。
             float level = 1.0f;
-            if (_playRunning) {  // 只在 TTS 真在播时压 TTS
-                // 说话 > 播报：检测到开口就把播报压到 duckVolume 的一半（相对正常播报 -12dB 左右，
-                // 听感明显变小，同时给 KWS 让出信噪比）；人声窗过后回正常播报音量。
-                // 音量走 _ttsGain → 填充回调里缩放 PCM，确定生效。
-                level = voiceDetected ? _duckVolume * 0.5f : _basePlaybackVolume;
-                _ttsGain = level;
-            }
-            @try { _voiceActivityCb(@(voiceDetected), voiceDetected); } @catch (NSException *e) {}
-            NSLog(@"%@ VOICE-DUCK %@ rms=%.4f thr=%.3f level=%.3f (说话压播报+播放)", kTag,
+            // 【2026-11-29 修复回调形态】旧写法 `@(voiceDetected)` 标量 + keepAlive=voiceDetected：
+            // DCloud weex 桥下标量参数形态不稳、且 keepAlive=NO 时回调一次性即被释放 →
+            // 媒体播放场景 JS 永远收不到（真机铁证：原生打了 VOICE-DUCK on，但 diag 里
+            // JS 层 VOICE-DUCK 一条都没有，播放因此没压低）。改为与 onWake 同形态：
+            // dictionary 参数 + keepAlive 恒 YES，保证每次 on/off 都能送达 JS。
+            @try { _voiceActivityCb(@{ @"active": @(voiceDetected) }, YES); } @catch (NSException *e) {}
+            NSLog(@"%@ VOICE-DUCK %@ rms=%.4f thr=%.3f ttsLevel=%.3f (只压媒体；播报恒定)", kTag,
                   voiceDetected ? @"on" : @"off", rms, _duckVoiceThreshold, level);
         }
     }

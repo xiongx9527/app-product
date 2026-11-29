@@ -115,7 +115,14 @@ export function createNativeWakeProvider(
     // 之前在 appCapture 的另一个 requireNativePlugin 实例上注册，回调永远不来。
     try {
       instance.onVoiceActivity?.((active) => {
-        options.onVoiceActivity?.(active === true || active === 1)
+        // DCloud 桥接形态不定：旧基座传 boolean/number，iOS 修复后传 { active }。
+        // 统一归一化，避免标量形态在部分基座下丢失导致媒体播放不压低。
+        let on = false
+        if (typeof active === 'boolean') on = active
+        else if (typeof active === 'number') on = active === 1
+        else if (active && typeof active === 'object') on = (active as { active?: boolean | number }).active === true
+          || (active as { active?: boolean | number }).active === 1
+        options.onVoiceActivity?.(on)
       })
     } catch (e) { console.warn('[wake] onVoiceActivity 绑定失败', e) }
   }
