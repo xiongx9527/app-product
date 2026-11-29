@@ -27,9 +27,12 @@ import time
 from typing import Any
 
 import catalog  # 目录种子数据（seed/*.json）
+import db_adapter  # SQLAlchemy Core 连接/方言适配（三种库统一）
 
 # ── 连接与缓存（模块级单例）────────────────────────────────────────
 _db_path: str | None = None
+_db_kind: str = "sqlite"        # sqlite | mysql；配了 MySQL 时不再用 SQLite
+_mysql_dsn: str | None = None   # mysql://user:pass@host:port/db
 # 每线程一条连接：共享单连接被线程池并发 execute() 会触发 sqlite3.InterfaceError。
 _conn_local = threading.local()
 _lock = threading.Lock()
@@ -45,23 +48,54 @@ _MAX_EVENTS = 5000
 _MAX_AUDIT = 5000
 
 
-def configure(db_path: str) -> None:
-    """主文件在运行目录确定后调用，指定 voice.db 的位置。
+def configure(db_path: str | None = None, *, db_kind: str | None = None,
+              mysql_dsn: str | None = None, dsn: str | None = None) -> None:
+    """主文件在运行目录确定后调用，指定数据库。
 
-    切换库路径时重置本线程连接与配置缓存，避免连到旧库 / 读到旧缓存（单实例启动
-    只调一次不受影响；测试 / 多库切换场景必须重置）。
+    db_kind=mysql/postgresql（或没显式指定但配了 DSN）时走对应库，db_path 可为 None，
+    从源头杜绝 SQLite 文件落地；否则用 db_path 的 SQLite。
+    切换库时重置连接池与配置缓存。
     """
-    global _db_path
-    new_path = os.path.abspath(os.path.expanduser(db_path))
-    if new_path != _db_path:
+    global _db_path, _db_kind, _mysql_dsn
+    kind = (db_kind or os.environ.get("VOICE_DB") or "").strip().lower()
+    conn_dsn = (dsn or mysql_dsn or os.environ.get("VOICE_MYSQL_DSN")
+                or os.environ.get("VOICE_REMOTE_DSN") or os.environ.get("VOICE_PG_DSN") or "").strip()
+    if not kind:
+        if conn_dsn.startswith("mysql://"):
+            kind = "mysql"
+        elif conn_dsn.startswith(("postgres://", "postgresql://")):
+            kind = "postgresql"
+        else:
+            kind = "sqlite"
+    if kind in ("pg", "postgres"):
+        kind = "postgresql"
+    if kind not in ("sqlite", "mysql", "postgresql"):
+        raise ValueError(f"未知 VOICE_DB 类型: {kind}（可用 sqlite/mysql/postgresql）")
+    if kind != "sqlite" and not conn_dsn:
+        raise ValueError(f"{kind} 后端需要 DSN")
+    new_path = os.path.abspath(os.path.expanduser(db_path)) if kind == "sqlite" and db_path else None
+    changed = (kind != _db_kind) or (new_path != _db_path) or (conn_dsn != (_mysql_dsn or ""))
+    if changed:
         old = getattr(_conn_local, "c", None)
         if old is not None:
             try:
                 old.close()
             finally:
                 _conn_local.c = None
+        try:
+            import db_adapter
+            db_adapter.close_engines()
+        except Exception:
+            pass
         _invalidate_cache()
+    _db_kind = kind
     _db_path = new_path
+    _mysql_dsn = conn_dsn or None
+
+
+def _configured() -> bool:
+    """是否已配置数据库（mysql/pg 时 _db_path 为 None，但仍是已配置状态）。"""
+    return _db_kind != "sqlite" or _db_path is not None
 
 
 def set_auto_seed(enabled: bool) -> None:
@@ -74,15 +108,14 @@ def set_auto_seed(enabled: bool) -> None:
     _auto_seed = bool(enabled)
 
 
-def _conn_get() -> sqlite3.Connection:
-    # 每个线程各持一条连接，避免单连接被 anyio 线程池并发 execute() 时触发
-    # sqlite3.InterfaceError（bad parameter or other API misuse）——这是 admin
-    # 请求偶发 500、保存偶发未落库的根因。写操作仍由 _lock 串行化，防止多
-    # 条连接同时写造成 database is locked。
+def _conn_get():
+    # 统一用 SQLAlchemy Core Engine（自带连接池，三种库一致），方言由框架处理。
+    # _EngineConnection 每次 execute 借连接→预取结果→归还，借还原子化；写仍由 _lock 串行化。
     c = getattr(_conn_local, "c", None)
     if c is None:
-        c = sqlite3.connect(_db_path, check_same_thread=False, timeout=5.0)
-        c.row_factory = sqlite3.Row
+        import db_adapter
+        engine = db_adapter.get_engine(_db_kind, db_path=_db_path, dsn=_mysql_dsn)
+        c = db_adapter._EngineConnection(engine, _db_kind)
         _conn_local.c = c
     return c
 
@@ -185,278 +218,19 @@ SCHEMA_CHANGES: dict[int, tuple[str, list[str]]] = {
         "能力声明 + 健康状态），对外经 /a2a/{name}/ 与 /a2a 转发", []),
 }
 
+def _run_script(c, script: str) -> None:
+    """执行多语句建表脚本：三种库统一拆句 + DDL 方言转换（SQLite 原样）。"""
+    import db_adapter
+    for stmt in db_adapter.split_sql_script(script):
+        c.execute(db_adapter.ddl_convert(stmt, _db_kind))
+
+
 def ensure_schema() -> None:
-    """建表（幂等）+ 版本管理。首次运行、或升级新增表 / 列时都安全。"""
+    """建表（幂等）+ 版本管理。DDL 由 SQLAlchemy MetaData 按方言自动建表。"""
+    import schema_ddl
+    engine = db_adapter.get_engine(_db_kind, db_path=_db_path, dsn=_mysql_dsn)
+    schema_ddl.metadata.create_all(engine)
     c = _conn_get()
-    c.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS schema_version (
-            version     INTEGER PRIMARY KEY,
-            applied_at  INTEGER,
-            description TEXT          -- 该版本做了什么表结构变更（见 SCHEMA_CHANGES）
-        );
-        -- 配置键值表：配置的真相源。updated_by 记录最近修改者（审计用）。
-        CREATE TABLE IF NOT EXISTS config_kv (
-            key        TEXT PRIMARY KEY,
-            value      TEXT,
-            updated_at INTEGER NOT NULL,
-            updated_by TEXT
-        );
-        -- 运行事件流（启动 / 健康 / 错误），meta 存 JSON 附加信息。
-        CREATE TABLE IF NOT EXISTS events (
-            id      INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts      INTEGER NOT NULL,
-            level   TEXT NOT NULL DEFAULT 'info',
-            source  TEXT,
-            message TEXT NOT NULL,
-            meta    TEXT
-        );
-        -- 配置变更审计（谁、什么时候、改了什么）。
-        CREATE TABLE IF NOT EXISTS audit (
-            id      INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts      INTEGER NOT NULL,
-            actor   TEXT,
-            action  TEXT NOT NULL,
-            detail  TEXT
-        );
-        -- 健康快照历史（周期写入 /health，便于排查）。
-        CREATE TABLE IF NOT EXISTS health_snapshots (
-            id      INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts      INTEGER NOT NULL,
-            payload TEXT
-        );
-        -- 管理员登录会话：落库后可跨重启 / 多实例保持一致（不再因重启掉登录）。
-        CREATE TABLE IF NOT EXISTS admin_sessions (
-            token      TEXT PRIMARY KEY,
-            username   TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL
-        );
-        -- 管理面板账号密码：独立表，不写 config_kv（config_kv 会被 voice_sync 全量
-        -- 推到远端 Postgres + Redis 缓存，密码进去等于明文同步到远端）。单行表，id 固定 1。
-        CREATE TABLE IF NOT EXISTS admin_credentials (
-            id         INTEGER PRIMARY KEY CHECK(id = 1),
-            username   TEXT NOT NULL,
-            password   TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-        -- 管理面板多账号（v10）：username 唯一；role=viewer/operator/admin；is_builtin 为
-        -- 内置管理员（不可删/改角色/禁用/被重置密码，只能自己改）。同样不进 config_kv。
-        CREATE TABLE IF NOT EXISTS admin_users (
-            username   TEXT PRIMARY KEY,
-            password   TEXT NOT NULL,
-            role       TEXT NOT NULL DEFAULT 'viewer',
-            enabled    INTEGER NOT NULL DEFAULT 1,
-            is_builtin INTEGER NOT NULL DEFAULT 0,
-            updated_at INTEGER NOT NULL
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_builtin
-            ON admin_users(is_builtin) WHERE is_builtin = 1;
-        -- 单账号单独授权（v20）：在指定功能域上授予权限级别，不改变账号自身角色。
-        -- 鉴权时按请求路径推导功能域，取「账号角色」与「该域授权」的较高者与路由要求比较。
-        CREATE TABLE IF NOT EXISTS admin_grants (
-            username   TEXT NOT NULL,
-            feature    TEXT NOT NULL,
-            role       TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (username, feature)
-        );
-        -- 角色功能矩阵（v21）：角色×功能域是否可用。无记录时用代码默认矩阵。
-        CREATE TABLE IF NOT EXISTS role_features (
-            role       TEXT NOT NULL,
-            feature    TEXT NOT NULL,
-            enabled    INTEGER NOT NULL DEFAULT 1,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (role, feature)
-        );
-        -- API Key（v10）：只存哈希，不存明文。not_before/expires_at 为秒级 epoch（NULL=不限）；
-        -- allowed_ips 为 JSON 数组（空=不额外限制）；owner_* 为将来外部用户预留，本期不用。
-        CREATE TABLE IF NOT EXISTS admin_api_keys (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_hash    TEXT NOT NULL UNIQUE,
-            key_prefix  TEXT NOT NULL,
-            name        TEXT NOT NULL DEFAULT '',
-            enabled     INTEGER NOT NULL DEFAULT 1,
-            not_before  INTEGER,
-            expires_at  INTEGER,
-            allowed_ips TEXT NOT NULL DEFAULT '[]',
-            owner_type  TEXT NOT NULL DEFAULT '',
-            owner_id    TEXT NOT NULL DEFAULT '',
-            created_at  INTEGER NOT NULL,
-            updated_at  INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON admin_api_keys(key_hash);
-        -- 限流策略（v13）：阈值模板，多个 key 可复用；is_builtin 为内置兜底策略（唯一、不可删/禁）。
-        -- is_default 仅作标记，允许多个。
-        CREATE TABLE IF NOT EXISTS rate_policies (
-            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-            name                TEXT NOT NULL UNIQUE,
-            description         TEXT,
-            req_per_min         INTEGER NOT NULL,
-            llm_tokens_per_min  INTEGER NOT NULL,
-            asr_seconds_per_min INTEGER NOT NULL,
-            tts_chars_per_min   INTEGER NOT NULL,
-            embed_tokens_per_min INTEGER NOT NULL DEFAULT 0,
-            rerank_tokens_per_min INTEGER NOT NULL DEFAULT 0,
-            enabled             INTEGER NOT NULL DEFAULT 1,
-            is_default          INTEGER NOT NULL DEFAULT 0,
-            is_builtin          INTEGER NOT NULL DEFAULT 0,
-            period              TEXT NOT NULL DEFAULT 'minute',  -- 限流单位 minute/hour/day/week/month
-            created_at          INTEGER NOT NULL,
-            updated_at          INTEGER NOT NULL
-        );
-        -- is_builtin 唯一索引在 _migrate() 补列后创建（老库补列前建索引会报 no such column）。
-        -- 限流策略绑定（v11）：key ↔ 策略多对多；取所有启用策略的阈值最小值。
-        CREATE TABLE IF NOT EXISTS rate_policy_bindings (
-            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_id    INTEGER NOT NULL REFERENCES admin_api_keys(id) ON DELETE CASCADE,
-            policy_id INTEGER NOT NULL REFERENCES rate_policies(id) ON DELETE CASCADE,
-            UNIQUE(key_id, policy_id)
-        );
-        -- MCP 中转上游（v17）：name 作工具前缀，headers_json 脱敏存储，健康状态回写。
-        CREATE TABLE IF NOT EXISTS mcp_servers (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            name         TEXT NOT NULL UNIQUE,
-            url          TEXT NOT NULL,
-            headers_json TEXT NOT NULL DEFAULT '{}',
-            enabled      INTEGER NOT NULL DEFAULT 1,
-            timeout_sec  INTEGER NOT NULL DEFAULT 30,
-            last_ok      INTEGER,
-            last_error   TEXT,
-            last_seen    INTEGER,
-            created_at   INTEGER NOT NULL,
-            updated_at   INTEGER NOT NULL
-        );
-        -- A2A 中转后端 agent（v29）：name 作虚拟路径段，base_url 指向上游 A2A 端点，
-        -- headers_json 脱敏存后端鉴权头，capabilities_json 存能力/技能声明（发现失败时兜底）。
-        CREATE TABLE IF NOT EXISTS a2a_agents (
-            id                INTEGER PRIMARY KEY AUTOINCREMENT,
-            name              TEXT NOT NULL UNIQUE,
-            base_url          TEXT NOT NULL,
-            description       TEXT NOT NULL DEFAULT '',
-            capabilities_json TEXT NOT NULL DEFAULT '{}',
-            enabled           INTEGER NOT NULL DEFAULT 1,
-            headers_json      TEXT NOT NULL DEFAULT '{}',
-            timeout_sec       INTEGER NOT NULL DEFAULT 30,
-            last_ok           INTEGER,
-            last_error        TEXT,
-            last_seen         INTEGER,
-            created_at        INTEGER NOT NULL,
-            updated_at        INTEGER NOT NULL
-        );
-        -- MCP 工具授权（v17）：key_id=0 为默认工具哨兵（所有 Key 自动拥有），>0 为某 Key 专属。
-        CREATE TABLE IF NOT EXISTS mcp_tool_acl (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_id          INTEGER NOT NULL,
-            qualified_name  TEXT NOT NULL,
-            created_at      INTEGER NOT NULL,
-            UNIQUE(key_id, qualified_name)
-        );
-        -- 其他工具（v22）：直接 HTTP 调用的工具，走内置 default 网关，工具名 default__xxx。
-        CREATE TABLE IF NOT EXISTS mcp_http_tools (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            name          TEXT NOT NULL UNIQUE,
-            description   TEXT NOT NULL DEFAULT '',
-            url           TEXT NOT NULL,
-            method        TEXT NOT NULL DEFAULT 'POST',
-            headers_json  TEXT NOT NULL DEFAULT '{}',
-            params_json   TEXT NOT NULL DEFAULT '{}',
-            enabled       INTEGER NOT NULL DEFAULT 1,
-            in_mcp        INTEGER NOT NULL DEFAULT 0,  -- 是否加入 MCP 工具清单（需手动选）
-            timeout_sec   INTEGER NOT NULL DEFAULT 30,
-            created_at    INTEGER NOT NULL,
-            updated_at    INTEGER NOT NULL
-        );
-        -- MCP 工具缓存（v26）：从上游发现的工具元数据落库。上游临时不可用时工具仍在对外清单，
-        -- 调用时才报上游不可用；refresh 成功才替换该 server 的记录，失败的保留旧缓存。
-        CREATE TABLE IF NOT EXISTS mcp_discovered_tools (
-            qualified_name  TEXT PRIMARY KEY,
-            server_id       INTEGER NOT NULL,
-            source_type     TEXT NOT NULL DEFAULT 'gateway',  -- gateway / http_tool
-            source_id       INTEGER NOT NULL DEFAULT 0,       -- 网关 id / 其他工具 id
-            orig_name       TEXT NOT NULL,
-            description     TEXT NOT NULL DEFAULT '',
-            input_schema    TEXT NOT NULL DEFAULT '{}',
-            updated_at      INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_mcp_discovered_server ON mcp_discovered_tools(server_id);
-        -- Skills（v25）：提示词知识型技能。name 唯一标识（英文短横线），description 一句话摘要
-        -- 供 agent 判断是否加载，content 为 markdown 正文。全部落库，重启即可用。
-        CREATE TABLE IF NOT EXISTS skills (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            name         TEXT NOT NULL UNIQUE,
-            description  TEXT NOT NULL DEFAULT '',
-            content      TEXT NOT NULL DEFAULT '',
-            enabled      INTEGER NOT NULL DEFAULT 1,
-            created_at   INTEGER NOT NULL,
-            updated_at   INTEGER NOT NULL
-        );
-        -- 音色目录：每条带 provider / model 与中英描述，供 /voice/v1/audio/voices 查询。
-        -- 用表维护（不再硬编码），首次初始化时播种内置(edge-tts) + 全部 dashscope 音色。
-        CREATE TABLE IF NOT EXISTS voices (
-            id         TEXT PRIMARY KEY,
-            provider   TEXT NOT NULL DEFAULT 'builtin',
-            model      TEXT NOT NULL DEFAULT '',
-            desc_zh    TEXT,
-            desc_en    TEXT,
-            sort       INTEGER NOT NULL DEFAULT 0,
-            is_default INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_voices_pm ON voices(provider, model);
-        -- ASR / TTS 模型目录：按 kind('stt'/'tts') + provider 维护，每 provider 一个默认模型。
-        -- protocol 是「调用形态」线协议（http / ws / http-async），与 LLM 侧「协议 ≠ 厂商」
-        -- 口径一致：不带厂商名/引擎名，厂商由 provider 列单独表达；同一 provider 下可有多种形态。
-        -- 与 voices 表配合：voices 的 (provider, model) 指向这里的模型；用表维护不再硬编码。
-        CREATE TABLE IF NOT EXISTS speech_models (
-            kind       TEXT NOT NULL,
-            provider   TEXT NOT NULL,
-            protocol   TEXT NOT NULL DEFAULT '',
-            model      TEXT NOT NULL,
-            is_default INTEGER NOT NULL DEFAULT 0,
-            sort       INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(kind, provider, model)
-        );
-        CREATE INDEX IF NOT EXISTS idx_speech_models_kp ON speech_models(kind, provider);
-        -- 实际启用的模型（用户在配置页勾选的）：与「基础模型库」speech_models 严格分开。
-        -- speech_models 只由 seed / init_catalog.py 维护，是全量官方目录，保存动作绝不写它；
-        -- 这张表只存「当前真正要用上的」模型，按 (kind, provider) 整体替换，取消勾选即删除。
-        CREATE TABLE IF NOT EXISTS enabled_speech_models (
-            kind       TEXT NOT NULL,
-            provider   TEXT NOT NULL,
-            model      TEXT NOT NULL,
-            is_default INTEGER NOT NULL DEFAULT 0,
-            sort       INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(kind, provider, model)
-        );
-        CREATE INDEX IF NOT EXISTS idx_enabled_models_kp ON enabled_speech_models(kind, provider);
-        -- ASR 纠错词表（权威源，供所有客户端同步）：主表 correct（正确词，唯一）+ 变体表 wrong（错词）。
-        -- 与网关侧 asr_corrections / asr_correction_variants 两表结构一致，同步时联表成 flat {wrong,pinyin,correct}。
-        -- learn_correction 工具写入：先 upsert 主表拿 id，再 upsert 变体。
-        CREATE TABLE IF NOT EXISTS asr_corrections (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            correct    TEXT NOT NULL UNIQUE,   -- 正确词
-            pinyin     TEXT NOT NULL DEFAULT '', -- 正确词拼音
-            note       TEXT,
-            updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS asr_correction_variants (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            correction_id INTEGER NOT NULL,    -- 主表 id
-            wrong         TEXT NOT NULL,       -- 错词（识别错的文本）
-            pinyin        TEXT NOT NULL DEFAULT '', -- 错词拼音，匹配用它
-            note          TEXT,
-            updated_at    INTEGER NOT NULL,
-            UNIQUE(correction_id, wrong),
-            FOREIGN KEY(correction_id) REFERENCES asr_corrections(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_asr_variants_cid ON asr_correction_variants(correction_id);
-        CREATE INDEX IF NOT EXISTS idx_asr_variants_pinyin ON asr_correction_variants(pinyin);
-        CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-        CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
-        CREATE INDEX IF NOT EXISTS idx_health_ts ON health_snapshots(ts);
-        CREATE INDEX IF NOT EXISTS idx_sessions_exp ON admin_sessions(expires_at);
-        """
-    )
     c.commit()
     _migrate()
     # 启用表迁移与 schema 版本无关：老库已是最新版但启用表为空时（例如升级后
@@ -466,8 +240,17 @@ def ensure_schema() -> None:
 
 
 def _has_column(table: str, col: str) -> bool:
-    rows = _conn_get().execute(f"PRAGMA table_info({table})").fetchall()
-    return any(r["name"] == col for r in rows)
+    if _db_kind == "sqlite":
+        rows = _conn_get().execute(f"PRAGMA table_info({table})").fetchall()
+        return any(r["name"] == col for r in rows)
+    # MySQL / PostgreSQL：查 information_schema
+    schema = "DATABASE()" if _db_kind == "mysql" else "CURRENT_SCHEMA()"
+    rows = _conn_get().execute(
+        "SELECT 1 FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA=" + schema + " AND TABLE_NAME=? AND COLUMN_NAME=?",
+        (table, col),
+    ).fetchall()
+    return bool(rows)
 
 
 def _apply_change_ddl(c: sqlite3.Connection, instruction: str) -> None:
@@ -482,6 +265,11 @@ def _apply_change_ddl(c: sqlite3.Connection, instruction: str) -> None:
     if len(parts) == 4 and parts[0] == "col":
         _, table, column, decl = parts
         if not _has_column(table, column):
+            if _db_kind != "sqlite":
+                # MySQL/PG 的 TEXT/BLOB 列不能有 DEFAULT，改 VARCHAR；
+                # INTEGER PRIMARY KEY 等只在建表时有效，补列去掉。
+                decl = re.sub(r"\bTEXT\b", "VARCHAR(512)", decl, flags=re.I)
+                decl = re.sub(r"\s+PRIMARY\s+KEY", "", decl, flags=re.I)
             c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     elif len(parts) == 3 and parts[0] == "dropcol":
         _, table, column = parts
@@ -491,7 +279,7 @@ def _apply_change_ddl(c: sqlite3.Connection, instruction: str) -> None:
 
 def schema_history() -> list[dict[str, Any]]:
     """按版本返回表结构变更记录（含说明与应用时间），供管理面板 / 运维查看。"""
-    if _db_path is None:
+    if not _configured():
         return []
     rows = _conn_get().execute(
         "SELECT version, applied_at, description FROM schema_version ORDER BY version"
@@ -709,7 +497,7 @@ def session_renew(token: str | None, ttl: int | None = None) -> bool:
 # ── 管理面板凭据（独立表，不进 config_kv / 远程同步）─────────────────
 def admin_credentials_get() -> dict[str, str] | None:
     """读取单行凭据；未初始化返回 None。"""
-    if _db_path is None:
+    if not _configured():
         return None
     row = _conn_get().execute(
         "SELECT username, password FROM admin_credentials WHERE id=1"
@@ -1423,7 +1211,7 @@ def _invalidate_cache() -> None:
 
 def get_config(key: str, default: str | None = None) -> str | None:
     """带缓存读取单键；DB 未配置或键不存在返回 default。"""
-    if _db_path is None:
+    if not _configured():
         return default
     _load_cache()
     v = _cache.get(key)
@@ -1432,7 +1220,7 @@ def get_config(key: str, default: str | None = None) -> str | None:
 
 def load_config() -> dict[str, str]:
     """全量配置（缓存）。"""
-    if _db_path is None:
+    if not _configured():
         return {}
     _load_cache()
     return dict(_cache)
@@ -1458,7 +1246,7 @@ def _set_config_raw(key: str, value: str, updated_at: int) -> None:
 
 def dump_config_ts() -> dict[str, tuple[str, int]]:
     """全量配置 + 时间戳，供远程同步做按时间合并。"""
-    if _db_path is None:
+    if not _configured():
         return {}
     _load_cache()
     rows = _conn_get().execute(
@@ -1514,12 +1302,20 @@ def append_event(level: str, source: str, message: str, meta: Any = None) -> Non
             "INSERT INTO events(ts, level, source, message, meta) VALUES(?,?,?,?,?)",
             (int(time.time()), level, source, message, meta_json),
         )
-        # 超量则删最旧的；用子查询避免一次性拉全表。
-        cur.execute(
-            "DELETE FROM events WHERE id <= (SELECT MAX(id) - ? FROM events)",
-            (_MAX_EVENTS,),
-        )
+        # 超量则删最旧的；先算阈值再删（拆两步兼容 MySQL 禁止同表子查询）。
+        _trim_oldest("events", _MAX_EVENTS)
         cur.commit()
+
+
+def _trim_oldest(table: str, keep: int) -> None:
+    """保留最近 keep 行，删除更早的；跨库通用（先查阈值，避免同表子查询）。"""
+    c = _conn_get()
+    row = c.execute(f"SELECT MAX(id) AS m FROM {table}").fetchone()
+    if not row or row["m"] is None:
+        return
+    threshold = int(row["m"]) - keep
+    if threshold > 0:
+        c.execute(f"DELETE FROM {table} WHERE id <= ?", (threshold,))
 
 
 def append_health(payload: Any) -> None:
@@ -1539,7 +1335,7 @@ def append_health(payload: Any) -> None:
 
 
 def recent_events(limit: int = 200) -> list[dict[str, Any]]:
-    if _db_path is None:
+    if not _configured():
         return []
     rows = (
         _conn_get()
@@ -1561,15 +1357,12 @@ def append_audit(actor: str, action: str, detail: str) -> None:
             "INSERT INTO audit(ts, actor, action, detail) VALUES(?,?,?,?)",
             (int(time.time()), actor, action, detail),
         )
-        cur.execute(
-            "DELETE FROM audit WHERE id <= (SELECT MAX(id) - ? FROM audit)",
-            (_MAX_AUDIT,),
-        )
+        _trim_oldest("audit", _MAX_AUDIT)
         cur.commit()
 
 
 def recent_audit(limit: int = 50) -> list[dict[str, Any]]:
-    if _db_path is None:
+    if not _configured():
         return []
     rows = (
         _conn_get()
@@ -1584,7 +1377,7 @@ def recent_audit(limit: int = 50) -> list[dict[str, Any]]:
 
 
 def stats() -> dict[str, int]:
-    if _db_path is None:
+    if not _configured():
         return {"config": 0, "events": 0, "audit": 0, "health": 0, "sessions": 0,
                 "voices": 0, "speech_models": 0, "enabled_models": 0}
     cur = _conn_get()
@@ -1635,7 +1428,7 @@ def list_asr_corrections(since: int = 0) -> list[dict[str, Any]]:
     load 进 asrCorrector。按 updated_at 增量同步——新增或修正映射都会前移 updated_at，
     客户端记录水位即可只拉变更，避免每次全量。
     """
-    if _db_path is None:
+    if not _configured():
         return []
     sql = """
         SELECT v.id AS variant_id, m.id AS main_id,
@@ -1654,7 +1447,7 @@ def list_asr_corrections(since: int = 0) -> list[dict[str, Any]]:
 
 def max_asr_correction_ts() -> int:
     """当前词表最大 updated_at（毫秒时间戳），供客户端记录同步水位。"""
-    if _db_path is None:
+    if not _configured():
         return 0
     row = _conn_get().execute(
         "SELECT MAX(updated_at) AS ts FROM asr_correction_variants"
@@ -1666,7 +1459,7 @@ def upsert_asr_correction(correct: str, correct_pinyin: str, wrong: str, wrong_p
                           note: str = "") -> dict[str, Any]:
     """写入一条错词→正确词（learn_correction 用）。主表按 correct 去重，变体按 (correction_id, wrong) 去重。
     返回 {correct, wrong, updated_at, is_new}。updated_at 用毫秒时间戳，保证增量同步水位精确。"""
-    if _db_path is None:
+    if not _configured():
         return {}
     c = _conn_get()
     now_ms = int(time.time() * 1000)
@@ -1705,7 +1498,7 @@ def upsert_asr_correction(correct: str, correct_pinyin: str, wrong: str, wrong_p
 
 def list_voices(provider: str | None = None, model: str | None = None) -> list[dict[str, Any]]:
     """按 provider / model 过滤（均可空）返回音色目录，含 is_default 标记。"""
-    if _db_path is None:
+    if not _configured():
         return []
     sql = "SELECT id, provider, model, desc_zh, desc_en, is_default FROM voices"
     clauses: list[str] = []
@@ -1725,7 +1518,7 @@ def list_voices(provider: str | None = None, model: str | None = None) -> list[d
 
 def default_voice(provider: str, model: str) -> str | None:
     """取某 provider+model 的默认音色 id；没有则 None。"""
-    if _db_path is None:
+    if not _configured():
         return None
     row = _conn_get().execute(
         "SELECT id FROM voices WHERE provider=? AND model=? AND is_default=1 LIMIT 1",
@@ -1736,7 +1529,7 @@ def default_voice(provider: str, model: str) -> str | None:
 
 def set_default_voice(provider: str, model: str, voice_id: str) -> bool:
     """把某 provider+model 下的某个音色设为默认（同模型其余取消默认）。"""
-    if _db_path is None:
+    if not _configured():
         return False
     with _lock:
         c = _conn_get()
@@ -1759,7 +1552,7 @@ def upsert_voice(
     is_default: bool = False,
 ) -> None:
     """新增 / 更新一个音色；is_default=True 时会清掉同 provider+model 的其它默认。"""
-    if _db_path is None:
+    if not _configured():
         return
     with _lock:
         c = _conn_get()
@@ -1777,7 +1570,7 @@ def upsert_voice(
 
 
 def delete_voice(voice_id: str) -> None:
-    if _db_path is None:
+    if not _configured():
         return
     with _lock:
         _conn_get().execute("DELETE FROM voices WHERE id=?", (voice_id,))
@@ -1811,7 +1604,7 @@ def _seed_speech_models() -> None:
 
 def list_speech_models(kind: str | None = None, provider: str | None = None) -> list[dict[str, Any]]:
     """按 kind('stt'/'tts') / provider 过滤（均可空）返回模型目录，含 is_default。"""
-    if _db_path is None:
+    if not _configured():
         return []
     sql = "SELECT kind, provider, protocol, model, is_default, sort FROM speech_models"
     clauses: list[str] = []
@@ -1831,7 +1624,7 @@ def list_speech_models(kind: str | None = None, provider: str | None = None) -> 
 
 def default_speech_model(kind: str, provider: str) -> str | None:
     """取某 kind+provider 的默认模型；没有则 None。"""
-    if _db_path is None:
+    if not _configured():
         return None
     row = _conn_get().execute(
         "SELECT model FROM speech_models WHERE kind=? AND provider=? AND is_default=1 LIMIT 1",
@@ -1841,7 +1634,7 @@ def default_speech_model(kind: str, provider: str) -> str | None:
 
 
 def set_default_speech_model(kind: str, provider: str, model: str) -> bool:
-    if _db_path is None:
+    if not _configured():
         return False
     with _lock:
         c = _conn_get()
@@ -1870,7 +1663,7 @@ def upsert_speech_model(
     sort: int = 0,
 ) -> None:
     """新增 / 更新一个 ASR-TTS 模型；protocol 留空表示不覆盖已有协议。"""
-    if _db_path is None:
+    if not _configured():
         return
     with _lock:
         c = _conn_get()
@@ -1889,7 +1682,7 @@ def upsert_speech_model(
 
 def model_protocol(kind: str, provider: str, model: str) -> str:
     """取某模型的调用协议（http / ws / http-async）；查不到返回空串。"""
-    if _db_path is None:
+    if not _configured():
         return ""
     row = _conn_get().execute(
         "SELECT protocol FROM speech_models WHERE kind=? AND provider=? AND model=?",
@@ -1900,7 +1693,7 @@ def model_protocol(kind: str, provider: str, model: str) -> str:
 
 def set_speech_model_protocol(kind: str, provider: str, model: str, protocol: str) -> None:
     """只补协议，不动默认 / 排序（老库升级补字段时用，避免覆盖用户的选择）。"""
-    if _db_path is None:
+    if not _configured():
         return
     with _lock:
         c = _conn_get()
@@ -1914,7 +1707,7 @@ def set_speech_model_protocol(kind: str, provider: str, model: str, protocol: st
 
 def delete_voices_by_provider(provider: str) -> int:
     """删除某提供商的全部音色（初始化脚本 --reset 用）。返回删除行数。"""
-    if _db_path is None:
+    if not _configured():
         return 0
     with _lock:
         c = _conn_get()
@@ -1925,7 +1718,7 @@ def delete_voices_by_provider(provider: str) -> int:
 
 def delete_speech_models_by_provider(provider: str) -> int:
     """删除某提供商的全部 ASR/TTS 模型（初始化脚本 --reset 用）。返回删除行数。"""
-    if _db_path is None:
+    if not _configured():
         return 0
     with _lock:
         c = _conn_get()
@@ -1936,7 +1729,7 @@ def delete_speech_models_by_provider(provider: str) -> int:
 
 
 def delete_speech_model(kind: str, provider: str, model: str) -> None:
-    if _db_path is None:
+    if not _configured():
         return
     with _lock:
         _conn_get().execute(
@@ -1955,7 +1748,7 @@ def list_enabled_models(
     kind: str | None = None, provider: str | None = None
 ) -> list[dict[str, Any]]:
     """列出实际启用的模型；按 kind / provider 过滤（均可空）。"""
-    if _db_path is None:
+    if not _configured():
         return []
     sql = "SELECT kind, provider, model, is_default, sort FROM enabled_speech_models"
     clauses: list[str] = []
@@ -1993,7 +1786,7 @@ def replace_enabled_models(
 
     models 为空表示全部取消。默认模型必须在清单内，否则不标默认（由调用方回退）。
     """
-    if _db_path is None:
+    if not _configured():
         return
     seen: set[str] = set()
     clean: list[str] = []

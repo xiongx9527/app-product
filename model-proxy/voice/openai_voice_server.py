@@ -4862,6 +4862,9 @@ def main(argv=None) -> None:
     cache_disabled = correction_cache == "memory"
     cache_url = None if cache_disabled else redis_url
     store = config_store.configure(db_path, remote_dsn, cache_url)
+    # 管理数据库类型（SQLAlchemy 连接池；配了 DSN 自动用 MySQL/PG，否则 SQLite）
+    import voice_db as _vdb
+    _startup_log(f"[local-ai] 管理库: {_vdb._db_kind}（SQLAlchemy 连接池）", flush=True)
     # 管理会话存储：会话不落库，存 Redis（配了重启不丢）/ 内存兜底；鉴权直接查它。
     _startup_log(f"[local-ai] 管理会话: {online_store.backend()}（不落库）", flush=True)
 
@@ -4900,6 +4903,20 @@ def main(argv=None) -> None:
     except Exception as exc:  # noqa: BLE001
         # 纠错库初始化失败不应阻止语音服务启动（纠错是增强能力）
         _startup_log(f"[local-ai] 纠错词表库初始化失败（纠错功能不可用）: {exc}", flush=True)
+    # VOICE_DB=mysql 时：首次启动把 SQLite 历史数据迁入 MySQL（备份+标记，可重复运行）
+    if str(config_value("VOICE_DB", "sqlite")).strip().lower() == "mysql" \
+            or (not config_value("VOICE_DB", "") and config_value("VOICE_MYSQL_DSN", "").startswith("mysql://")):
+        try:
+            import migrate_sqlite_to_mysql
+            _sqlite_src = os.path.join(VOICE_HOME, "voice.db")
+            _mig = migrate_sqlite_to_mysql.migrate(_sqlite_src, config_value("VOICE_MYSQL_DSN", ""))
+            if _mig.get("ok") and not _mig.get("skipped"):
+                _startup_log(f"[local-ai] 数据迁移: SQLite → MySQL 完成 {_mig.get('stats')}", flush=True)
+            elif _mig.get("error"):
+                _startup_log(f"[local-ai] 数据迁移失败（保留 SQLite 备份）: {_mig['error']}", flush=True)
+        except Exception as _exc:  # noqa: BLE001
+            _startup_log(f"[local-ai] 数据迁移异常（忽略）: {_exc}", flush=True)
+
     seeded = store.seed_from_conf(_file_values())
     if seeded:
         _startup_log(

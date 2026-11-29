@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import os
+
 import voice_db
 import voice_sync
 from typing import Any
@@ -24,7 +26,8 @@ class ConfigStore:
         self.db_path = db_path
         self.remote_dsn = remote_dsn
         self.redis_url = redis_url
-        voice_db.configure(db_path)
+        # 显式传数据库类型/DSN（voice_db 内部也支持从 env 推断，这里更清晰）
+        voice_db.configure(db_path, db_kind=os.environ.get("VOICE_DB") or None)
         voice_db.ensure_schema()
         voice_sync.configure(remote_dsn, redis_url)
 

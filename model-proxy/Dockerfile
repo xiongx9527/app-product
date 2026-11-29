@@ -37,6 +37,7 @@ RUN python -m pip install --upgrade pip \
         -r voice/requirements-rerank.txt \
         pymysql \
         "psycopg[binary]" \
+        "SQLAlchemy>=2.0" \
     && python -m pip install "numpy==1.26.4" paddlepaddle==3.0.0 \
         -i https://www.paddlepaddle.org.cn/packages/stable/cpu/ \
     && python -m pip install "numpy==1.26.4" paddleocr==3.7.0 \

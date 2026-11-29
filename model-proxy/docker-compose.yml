@@ -56,6 +56,9 @@ services:
       # 也可用 VOICE_CORRECTION_DB 显式指定，值：sqlite|mysql|postgresql。
       VOICE_CORRECTION_DB: ${CORRECTION_DB:-mysql}
       VOICE_MYSQL_DSN: mysql://voice:${MYSQL_PASSWORD:-voice_pass}@mysql:3306/voice
+      # 管理库（配置/账号/MCP/A2A注册表等）：sqlite | mysql | postgresql
+      # 留空时按 VOICE_MYSQL_DSN / VOICE_REMOTE_DSN 自动推断；配了 DSN 就走对应库，不再用 SQLite
+      VOICE_DB: ${VOICE_DB:-}
       # 可选 PostgreSQL（把 CORRECTION_DB=postgresql 时生效）：
       # VOICE_REMOTE_DSN: postgresql://voice:${PG_PASSWORD:-voice_pass}@pgsql:5432/voice
       # 鉴权开关：需要 API-Key 时设 on（api-key 文件随 /data 挂载）：
