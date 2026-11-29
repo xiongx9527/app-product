@@ -1,5 +1,5 @@
 import type { FloatPositionKey } from '../adaptation/floatLayer'
-import type { DuckLevel } from './constants'
+import type { DuckLevel, DuckSensitivity } from './constants'
 
 /**
  * 运行模式：
@@ -153,6 +153,14 @@ export interface GeneralConfig {
    * 中断前 duck（检测人声开口给 KWS 让路）也按此强度压。
    */
   duckLevel?: DuckLevel
+  /**
+   * 【2026-11-28】唤醒检测灵敏度档位（high/medium/low）：控制播报期检测人声开口
+   * 压低播报给 KWS 让路的能量门槛。越高越灵敏（轻声也能触发 duck 让唤醒词被听到）。
+   * 缺省 medium（阈值 0.02，与旧行为一致）。实际阈值由 constants.DUCK_SENSITIVITY_RMS 映射。
+   */
+  duckSensitivity?: DuckSensitivity
+  /** duck 检测到人声后保持压低的时间（毫秒），缺省 800。下发原生，配置化不硬编码。 */
+  duckReleaseMs?: number
   /** 中断前 duck 开关：播报中检测到人声开口是否压低播报/媒体给 KWS 让路。缺省开。
    *  关掉后播报音量恒定，但"播报 duck 播放"（duckMusic）仍按 duckLevel 生效。 */
   interruptDuck?: boolean
@@ -231,6 +239,11 @@ export interface McpConfig {
   transport: 'sse' | 'http'
   /** MCP 连接失败重试次数（0=不重试）：公网偶发 fetch failed 时自动重连，默认 2。下次会话生效。 */
   retryCount: number
+  /**
+   * MCP session 定时探活间隔（毫秒）：定期列一次工具检查 session 是否失效，
+   * 失效（服务端重启后 Session not found）自动重连。默认 30000ms。下次会话生效。
+   */
+  sessionCheckMs: number
   servers: McpServerConfig[]
 }
 

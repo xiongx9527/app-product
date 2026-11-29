@@ -22,6 +22,9 @@ export function injectCredential(
   inputRaw: string | Record<string, unknown> | undefined,
   cred: AccountCredential | null,
   allowedKeys?: readonly string[],
+  /** 强制覆盖 input 里已有的值。用于 access_token 这类凭据换取工具：
+   *  其 schema 要求 username/password 必填，LLM 会自己编造错误密码，必须用账号本真相源覆盖。 */
+  force = false,
 ): { input: string; injected: boolean; fields: string[] } {
   let input: Record<string, unknown> = {}
   if (typeof inputRaw === 'string') {
@@ -38,7 +41,7 @@ export function injectCredential(
   for (const [k, v] of pairs) {
     if (!v) continue
     if (allowedKeys && !allowedKeys.includes(k)) continue
-    if (input[k] === undefined || input[k] === '') {
+    if (force || input[k] === undefined || input[k] === '') {
       input[k] = v
       fields.push(k)
     }

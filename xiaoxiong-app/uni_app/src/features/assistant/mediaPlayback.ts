@@ -6,6 +6,7 @@
  * B 站 dash 音轨、新闻播报都由网关下发短链，下载完成后统一交给 playMusic。
  */
 import { playMusic, preloadMusic, musicState } from '@/core/audio/musicPlayer'
+import { playPromptCue } from '@/core/audio/promptPlayer'
 
 export interface DownloadedMediaOptions {
   /** 播放遍数 */
@@ -24,19 +25,39 @@ export function playDownloadedMedia(
 ): void {
   const playOpts = opts?.loop != null ? { loop: opts.loop } : undefined
   if (opts?.preload) preloadMusic(title)
+  const t0 = Date.now()
+  // 【2026-11-28】加载慢安抚：短链转封装(B站 fMP4→ADTS)实测要 12 秒，超过 8 秒还没
+  // 下载完就播本地 mp3"还在加载，请稍候"——安抚用户不是卡死，纯声音、不堆界面文字。
+  // 成功/失败都清计时器，避免多首歌叠加提示。失败提示由 useAssistant 的 musicError watch 统一播。
+  const SLOW_MS = 8000
+  const slowTimer = setTimeout(() => {
+    console.info(`[mediaDownload] 加载慢 title=${title} elapsed=${Date.now() - t0}ms`)
+    playPromptCue('mediaLoading')
+  }, SLOW_MS)
+  const clearSlow = (): void => { clearTimeout(slowTimer) }
+
   uni.downloadFile({
     url: downloadUrl,
     success: (r) => {
+      clearSlow()
+      const ms = Date.now() - t0
       if (r.statusCode === 200 && r.tempFilePath) {
+        console.info(`[mediaDownload] 成功 title=${title} status=${r.statusCode} ms=${ms} size=${r.tempFilePath.length}`)
         playMusic(r.tempFilePath, title, playOpts)
         return
       }
-      // 下载返回非 200/无临时文件：有降级直播流就回退，否则显示失败态
+      const why = `下载失败(status=${r.statusCode}, 无文件=${!r.tempFilePath}, ${ms}ms)`
+      console.warn(`[mediaDownload] ${why}`)
+      musicState.musicErrorDetail.value = why
       if (opts?.fallbackUrl) playMusic(opts.fallbackUrl, title, playOpts)
       else musicState.musicError.value = true
     },
-    fail: () => {
-      // 有降级直播流就回退（旧行为），否则不静默吞掉：显示失败态
+    fail: (err) => {
+      clearSlow()
+      const ms = Date.now() - t0
+      const why = `下载失败(${err?.errMsg ?? '网络错误'}, ${ms}ms)`
+      console.warn(`[mediaDownload] ${why}`)
+      musicState.musicErrorDetail.value = why
       if (opts?.fallbackUrl) playMusic(opts.fallbackUrl, title, playOpts)
       else musicState.musicError.value = true
     },

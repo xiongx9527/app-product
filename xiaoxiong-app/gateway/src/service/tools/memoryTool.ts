@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { Lang } from '../../protocol'
 import type { MemoryEntry } from '../../service/dataService'
-import { classifyPreference } from '../skills/preference_skill/preferenceCategory'
+import { canClassify, classifyPreference } from '../skills/preference_skill/preferenceCategory'
 
 /**
  * 记忆读写接口（按当前设备维度，由 controller 用 DataService 包好 deviceId 注入）。
@@ -77,6 +77,14 @@ export function createRememberTool(lang: Lang | string, store: MemoryStore) {
         return p === 'en'
           ? 'That seems too trivial or unclear to remember; I will only store durable facts.'
           : '这个太零碎或说不清，我不记了；只记长期有用的习惯和偏好。'
+      }
+      // 分不了类 = 根本不是值得记的稳定事实（真机「记下年级和班级的数量」其实是问数请求）。
+      // 不落库，并把这句交还 LLM 当普通对话正常回答——返回值是给 LLM 的指令，不是给用户的话术，
+      // 所以这里说「按普通问题回答」，而不是「我不记了」，否则 LLM 会跟着回一句拒绝、把问数请求断掉。
+      if (!canClassify(args.value)) {
+        return p === 'en'
+          ? 'This is not a durable preference or habit worth remembering; it looks like a one-off request or question. Do not say you have remembered it. Just answer the user normally as an ordinary conversation.'
+          : '这不是值得长期记住的偏好或习惯，更像一次性的请求或提问。不要说已记住，把它当作普通对话，正常回答用户的问题。'
       }
       // 分类走确定性词表，不信 LLM 给的 key（真机实测 LLM 把「喜欢打乒乓球」的 key 抽成「下来」）。
       const key = classifyPreference(args.value)

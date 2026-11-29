@@ -22,7 +22,7 @@ import {
   mergeMemoryValue,
 } from './memoryPrompt'
 import { detectMemoryCommand } from './memoryControl'
-import { classifyPreference } from './preferenceCategory'
+import { canClassify, classifyPreference } from './preferenceCategory'
 import type { Skill, SkillContext, SkillModule } from '../types'
 
 interface PendingMemory {
@@ -41,6 +41,8 @@ function createPreferenceSkill(ctx: SkillContext): Skill {
       if (!cmd || !ctx.deviceId) return undefined
       const m = messages(ctx.lang).memory
       if (cmd.action === 'remember') {
+        // 分不了类 = 不是稳定偏好（如问数请求）：不落库、不口播，交还 LLM 当普通对话正常回答。
+        if (!canClassify(cmd.value)) return undefined
         await ctx.data.saveMemory(ctx.deviceId, cmd.key, cmd.value)
         await ctx.speak(m.remembered(cmd.key, cmd.value))
         return { consumed: true }
@@ -68,6 +70,9 @@ function createPreferenceSkill(ctx: SkillContext): Skill {
           const value = pending.value
           pending = null
           emitFinal()
+          // 分不了类 = 不是稳定偏好（如问数请求）：不落库、不口播，交还 LLM 当普通对话正常回答。
+          // emitFinal 已把这句原话发给界面；返回 consumed:false 让它继续走 LLM 出正常回答。
+          if (!canClassify(value)) return { consumed: false }
           // 分类用确定性词表（苹果→饮食、乒乓球→运动…），不靠 LLM 抽 key——
           // 真机实测 LLM 把「喜欢打乒乓球」抽成「下来」，用户明确说分类不靠谱。
           const key = classifyPreference(value)

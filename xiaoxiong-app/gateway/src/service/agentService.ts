@@ -22,6 +22,17 @@ import { createMemoryExtractor, type ExtractedMemory, type MemoryExtractor } fro
 import type { MemoryEntry } from './dataService'
 
 /**
+ * MCP session 失效判据（2026-11-28）。真机铁证：服务端重启/会话过期后，工具调用报
+ * `McpError: MCP error -32000: Connection closed` / `Session not found`，本轮问数直接失败。
+ * 定时探活最多 30s 延迟，撞上失效窗口就白说——故工具调用失败时即时判据+重连重试。
+ */
+function isMcpSessionError(text: string): boolean {
+  const low = (text ?? '').toLowerCase()
+  return ['session not found', 'connection closed', 'mcp error -32000', 'session expired',
+    'session id', 'mcp error -32600'].some((k) => low.includes(k))
+}
+
+/**
  * 问数工具 ID 参数规范化（2026-11-26）。真机铁证：LLM 有时把 mcp_start 返回的整个对象
  * 塞进 mcp_question 的 chat_id（"[object Object]"），后端 longArgOrNull 用 Long.parseLong
  * 解析失败 → "无效的 ID 参数" → 反复刷新 token 重试十几次才出报表。这里在调用前把对象里的
@@ -113,6 +124,8 @@ export async function createAgentService(
   mcpServers: McpServerConfig[] = [],
   /** MCP 连接失败重试次数（0=不重试，缺省 2）：公网偶发 fetch failed 时自动重连。 */
   mcpRetryCount = 2,
+  /** MCP session 定时探活间隔（毫秒，缺省 30s）：服务端重启后 session 失效自动重连。 */
+  mcpSessionCheckMs = 30000,
   /** 通用自动学习引擎：有则注册 learn_correction 工具并包装所有工具（agent 只依赖此抽象）。 */
   autoLearnEngine?: AutoLearnEngine,
   /** skill 注入的提示词片段：拼进 baseSysPrompt（必须在 refreshNowPlaying 之前），缺省空。 */
@@ -140,15 +153,98 @@ export async function createAgentService(
   // 后台注册完成后下一轮即生效（首轮可能还没有 MCP 工具，可接受）。
   const toolkit = createToolkit(lang, locationProvider, memoryStore, requestLocation, autoMemory ?? false, autoLearnEngine)
   const mcpClients: McpClientHandle[] = []
+  /** 【2026-11-27】MCP session 定时探活定时器：服务端（19529）重启后 session 全丢，
+   *  stateful 客户端持旧 id 调用会报 -32600 Session not found、问数全挂。定期列一次工具
+   *  探活，失效就 close+connect 重建 session（同一 client 实例，工具引用不变），
+   *  用户无需重启 App。间隔来自设置页，缺省 30s。 */
+  let mcpSessionTimer: ReturnType<typeof setTimeout> | null = null
+  let mcpProbing = false
+  let mcpSessionStopped = false
+  /** 工具描述增强：对存在 access_token 工具的服务，补一句「先调 access_token 拿 token」。
+   *  初始注册与自愈重注册后都要跑（新增工具也要拿到凭据引导）。 */
+  const applyToolEnhancement = (): void => {
+    const enhanced = enhanceToolDescriptions((toolkit as unknown as { tools: Array<{ name?: string; description?: string; inputSchema?: unknown }> }).tools ?? [])
+    if (enhanced.length) bargeDiag(`TOOL-DESC enhanced n=${enhanced.length}`)
+  }
+
   const mcpReady = registerMcpServers(toolkit, mcpServers, mcpRetryCount)
     .then((clients) => {
       mcpClients.push(...clients)
-      // 工具自己告诉 LLM 凭据怎么用：对存在 access_token 工具的服务，动态给其工具描述补一句
-      // 「先调 access_token 拿 token 再作为入参传入」。不写死业务名（前缀从工具名提取），不污染系统提示词。
-      const enhanced = enhanceToolDescriptions((toolkit as unknown as { tools: Array<{ name?: string; description?: string; inputSchema?: unknown }> }).tools ?? [])
-      if (enhanced.length) bargeDiag(`TOOL-DESC enhanced n=${enhanced.length}`)
+      applyToolEnhancement()
+      // 启动 session 定时探活（间隔来自设置页，非法值已被上游收敛；0/极小值不启动）
+      const baseInterval = Number.isFinite(mcpSessionCheckMs) && mcpSessionCheckMs >= 5000
+        ? mcpSessionCheckMs : 30000
+      if (clients.length) {
+        // 递归 setTimeout（而非固定 setInterval）：连续失败时下次间隔翻倍，成功恢复基础间隔。
+        // 「失败越多等得越久」避免服务端长期不可用时高频空转；成功一次立刻恢复正常节奏。
+        let consecutiveFail = 0
+        const schedule = (delay: number) => {
+          if (mcpSessionStopped) return
+          mcpSessionTimer = setTimeout(async () => {
+            if (mcpProbing) { schedule(delay); return }
+            mcpProbing = true
+            let roundFailed = false
+            try {
+              for (const c of mcpClients) {
+                const ok = await c.probe()
+                if (!ok) {
+                  bargeDiag(`MCP-SESSION-EXPIRED name=${c.name} -> reconnect`)
+                  try {
+                    await c.reconnect()
+                    bargeDiag(`MCP-SESSION-RECONNECTED name=${c.name}`)
+                  } catch (e) {
+                    roundFailed = true
+                    bargeDiag(`MCP-SESSION-RECONNECT-FAIL name=${c.name} err=${(e as Error).message}`)
+                  }
+                }
+              }
+            } finally {
+              mcpProbing = false
+            }
+            // 连续失败递增间隔（base×2^n，封顶 5min）；成功清零。
+            if (roundFailed) consecutiveFail = Math.min(consecutiveFail + 1, 6)
+            else consecutiveFail = 0
+            const next = Math.min(baseInterval * 2 ** consecutiveFail, 300000)
+            bargeDiag(`MCP-SESSION-NEXT interval=${next}ms consecutiveFail=${consecutiveFail}`)
+            schedule(next)
+          }, delay)
+        }
+        schedule(baseInterval)
+        bargeDiag(`MCP-SESSION-CHECK-ARMED interval=${baseInterval}ms clients=${mcpClients.length}`)
+      }
     })
     .catch((e) => bargeDiag(`MCP-REGISTER error err=${(e as Error).message}`))
+
+  // 【工具自愈·根治 MCP 工具偶发缺失】真机铁证：某轮 toolkit 里 MCP 工具为空，
+  // LLM 看不到问数工具就不调、自己编「查询服务连不上」。原因未完全定位（可能长会话
+  // reconnect 后工具引用失效），但可确定性兜底：每轮 reply 前若 MCP 工具数为 0 且配了
+  // MCP server，就重新注册一遍。并发加锁避免重复注册导致工具堆积。
+  let mcpHealing: Promise<void> | null = null
+  const mcpToolCount = (): number =>
+    toolkit.getJSONSchemas().reduce((n, s) => n + ((s.function?.name ?? '').includes('__') ? 1 : 0), 0)
+  const healMcpTools = async (): Promise<void> => {
+    if (mcpToolCount() > 0 || mcpServers.length === 0) return
+    if (mcpHealing) { await mcpHealing; return }
+    mcpHealing = (async () => {
+      try {
+        bargeDiag(`MCP-HEAL start reason=mcp-tools-missing`)
+        await mcpReady.catch(() => undefined)
+        // 清掉可能残留的半死 MCP 工具（name 带 __ 且 type=mcp），避免重复
+        const tk = toolkit as unknown as { tools: Array<{ name?: string; type?: string }> }
+        tk.tools = tk.tools.filter((t) => !(t.type === 'mcp' && (t.name ?? '').includes('__')))
+        const clients = await registerMcpServers(toolkit, mcpServers, mcpRetryCount)
+        mcpClients.push(...clients)
+        applyToolEnhancement()
+        bargeDiag(`MCP-HEAL done tools=${mcpToolCount()} clients=${clients.length}`)
+      } catch (e) {
+        bargeDiag(`MCP-HEAL error err=${(e as Error).message}`)
+      } finally {
+        mcpHealing = null
+      }
+    })()
+    await mcpHealing
+  }
+
   // 【常驻诊断】记录每次工具调用（含 MCP 工具）：真机只能经 /api/diag/log 观测
   // 「LLM 到底有没有触发 MCP」。
   // 【凭据自动注入】工具名 `xxx__` 前缀 = 账号本 type（用户自定义，如 askdata）。
@@ -178,12 +274,16 @@ export async function createAgentService(
       const prefix = toolPrefix(name)
       if (prefix) {
         const cred = await getCredentialByType(prefix)
-        const result = injectCredential(toolCall.input, cred, allowedKeys)
+        // access_token 是凭据换取工具：schema 要求 username/password 必填，LLM 会自己编错密码，
+        // 必须用账号本真相源强制覆盖（其它工具保持「不覆盖 LLM 已填值」的语义）。
+        const isTokenTool = name.includes('__access_token')
+        const result = injectCredential(toolCall.input, cred, allowedKeys, isTokenTool)
         toolCall.input = result.input
-        if (result.injected) bargeDiag(`TOOL-CRED injected prefix=${prefix} fields=${result.fields.join(',')}`)
+        if (result.injected) bargeDiag(`TOOL-CRED injected prefix=${prefix} force=${isTokenTool} fields=${result.fields.join(',')}`)
         else if (!cred) bargeDiag(`TOOL-CRED none prefix=${prefix}`)
         // 3) mcp_* 兼容工具带 token 参数：注入 access_token 工具换到并缓存的 token。
         //    token 由账号本账号动态换取（每个账号自己的权限），绕开中转层静态 token 问题。
+        //    注：askdata 鉴权统一走 Java 侧 header（X-SQLBOT-TOKEN），工具入参不暴露 token。
         const cachedToken = getMcpTokenStyled(prefix)
         if (cachedToken && allowedKeys?.includes('token')) {
           let input: Record<string, unknown> = {}
@@ -233,6 +333,31 @@ export async function createAgentService(
     }
     let { last, chunks } = await runTool(toolCall)
     let text = resultText(last)
+
+    // 【MCP session 失效即时重连·2026-11-28】工具调用撞上 Session not found / Connection closed
+    // 时，不白说这一轮：立即重连所有 MCP client（幂等）并重试一次。定时探活最多 30s 延迟，
+    // 撞上服务端重启窗口就会让本轮问数失败——这里即时兜底。
+    if (last && isMcpSessionError(text) && mcpClients.length) {
+      bargeDiag(`MCP-TOOL-SESSION-LOST name=${name} -> reconnect+retry probing=${mcpProbing}`)
+      try {
+        // 定时探活正在重连时不再并发 close+connect（避免连接状态竞争），等它完成即可。
+        if (!mcpProbing) await Promise.all(mcpClients.map((c) => c.reconnect()))
+        else {
+          for (let i = 0; i < 20 && mcpProbing; i += 1) await new Promise((r) => setTimeout(r, 100))
+        }
+        const retried = await runTool(toolCall)
+        if (!isMcpSessionError(resultText(retried.last))) {
+          last = retried.last
+          chunks = retried.chunks
+          text = resultText(retried.last)
+          bargeDiag(`MCP-TOOL-RETRY-OK name=${name}`)
+        } else {
+          bargeDiag(`MCP-TOOL-RETRY-FAIL name=${name} text="${resultText(retried.last).slice(0, 120)}"`)
+        }
+      } catch (e) {
+        bargeDiag(`MCP-TOOL-RECONNECT-ERR name=${name} err=${(e as Error).message}`)
+      }
+    }
 
     // 【token 重试策略】仅 mcp_* 工具（prefix 存在、有 token 参数）且带账号本凭据：
     // - 401/token 失效 → 重新调 access_token 工具换 token（账号本账号密码），更新缓存后重试
@@ -332,6 +457,9 @@ export async function createAgentService(
   return {
     mcpClients,
     async closeMcp() {
+      // 停 session 探活定时器，避免会话结束后还在后台打探活请求
+      mcpSessionStopped = true
+      if (mcpSessionTimer) { clearTimeout(mcpSessionTimer); mcpSessionTimer = null }
       // 等后台连接收尾，避免「刚连上就被丢弃」或连接中的 client 泄漏
       await mcpReady
       // 逐个关闭 MCP 客户端（stdio 子进程 / 网络连接），忽略单个关闭错误，避免影响整体结束流程
@@ -341,6 +469,15 @@ export async function createAgentService(
     },
     async reply(userText, onDelta, onThinking) {
       refreshNowPlaying()
+      // 每轮先自愈：MCP 工具偶发缺失时自动重注册（正常有工具时零开销）
+      await healMcpTools()
+      // 【常驻诊断·根治工具偶发缺失】每轮打印实际下发给 LLM 的工具清单，定位
+      // 「LLM 该调 MCP 工具却没调」时 toolkit 里到底有没有工具。只记名字，长期保留。
+      {
+        const schemas = toolkit.getJSONSchemas()
+        const mcpNames = schemas.map((s) => s.function?.name ?? '').filter((n) => n.includes('__'))
+        bargeDiag(`REPLY-TOOLS total=${schemas.length} mcp=${mcpNames.length} names=${mcpNames.join(',')}`)
+      }
       const stream = agent.replyStream({ msgs: UserMsg({ name: 'user', content: userText }) })
       // 推理模型会把思考过程连同控制符当作普通文本流下发，这里按 channel 拆开：
       // 思考走 onThinking（不进 TTS），最终答案走 onDelta。

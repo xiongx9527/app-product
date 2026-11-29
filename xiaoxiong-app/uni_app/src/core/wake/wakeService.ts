@@ -34,6 +34,8 @@ export interface WakeServiceOptions {
   onError?: (message: string) => void
   /** KWS 就绪态：true=模型加载完成可喊词，false=加载失败（点圆球兜底）；raw 为原生原始 payload（诊断用） */
   onReady?: (ready: boolean, raw?: unknown) => void
+  /** 开口活动：说话压低播报+播放（必须与 onWake 同一原生实例注册）。旧基座无则静默降级 */
+  onVoiceActivity?: (active: boolean | number) => void
   wakeWords?: readonly string[]
   /** 识别语言，默认取配置页里的全局语言 */
   lang?: string
@@ -42,7 +44,7 @@ export interface WakeServiceOptions {
 export function createWakeService(options: WakeServiceOptions): WakeService {
   const words = options.wakeWords ?? DEFAULT_WAKE_WORDS
   const lang = options.lang ?? getLanguage()
-  const provider = selectProvider(words, lang)
+  const provider = selectProvider(words, lang, options.onVoiceActivity)
   let running = false
 
   return {
@@ -90,13 +92,17 @@ export function createWakeService(options: WakeServiceOptions): WakeService {
   }
 }
 
-function selectProvider(words: readonly string[], lang: string): WakeProvider {
+function selectProvider(
+  words: readonly string[],
+  lang: string,
+  onVoiceActivity?: (active: boolean | number) => void
+): WakeProvider {
   // #ifdef H5
   return createWebSpeechProvider(words, { lang })
   // #endif
 
   // #ifdef APP
-  return createNativeWakeProvider(words, { lang })
+  return createNativeWakeProvider(words, { lang, onVoiceActivity })
   // #endif
 
   return createUnsupportedProvider()

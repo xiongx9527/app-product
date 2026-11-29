@@ -212,7 +212,11 @@ const zhCN: Messages = {
     '直接调用工具或给一句最简短的回复即可。全程使用简体中文，不要中英混排。' +
     '【严禁输出工具名】永远不要把工具名或英文标识符（如 query_poem 等）' +
     '写进你的回答，它们不是给用户看的内容；需要执行操作时只调用工具本身，或在无法调用时' +
-    '用一句简短中文说明，绝不把这些英文词吐出来。',
+    '用一句简短中文说明，绝不把这些英文词吐出来。' +
+    '【严禁臆断失败原因】只有工具真实返回了错误，才能说失败及其原因；' +
+    '没有调用工具、或工具没返回错误时，绝不能声称"数据源认证失败""鉴权失败""服务故障""需要管理员修复"' +
+    '这类结论。若识别到的内容含糊、跑题或明显是杂音，就如实说没听清、请用户再说一遍，' +
+    '不要臆测任何系统故障，也不要复述上一轮的失败结论。',
   nowPlayingContext: (title, artist, contentType) => {
     const kind = contentType ? contentType : '内容'
     return (
@@ -245,9 +249,11 @@ const zhCN: Messages = {
     best: (days) => `帮你翻了黄历，最近最合适的日子：${days}。`,
     none: (activity) => `这一个月的黄历里都没找到宜${activity}的日子，换个事项或过阵子再问问我吧。`,
   },
-  llmUnavailable: () => '这边一时没接上，你稍后再问我一次好吗？',
+  // 必须与 llm-error.mp3 的预生成文案一致（audio-tool/generate-cues.sh）：
+  // 兜底时播报走本地 mp3、助手框走本函数，两句一致才不会出现「播的和显示的不一样」。
+  llmUnavailable: () => '回答出了问题，请稍后再问我一次。',
   music: {
-    playing: (title) => `正在为你播放：${title}。`,
+    playing: (title) => `正在准备为你播放：${title}，请稍等。`,
     switched: (title) => `已为你切换到：${title}。`,
     paused: () => '已暂停。',
     resumed: () => '继续播放。',
@@ -327,7 +333,7 @@ const zhCN: Messages = {
   },
   news: {
     title: (keyword) => (keyword ? `${keyword}新闻播报` : '今日新闻播报'),
-    playing: (title) => `正在为你播报：${title}。`,
+    playing: (title) => `正在准备为你播放：${title}，请稍等。`,
     intro: (count, keyword) =>
       keyword
         ? `查到 ${count} 条与「${keyword}」相关的新闻：`
@@ -343,7 +349,7 @@ const zhCN: Messages = {
   },
   baike: {
     prompt: () => '想查谁的百科？比如说「百科李存勖」。',
-    playing: (title) => `正在为你播报：${title}。`,
+    playing: (title) => `正在准备为你播放：${title}，请稍等。`,
   },
   sources: { smzdm: '什么值得买' },
   llmFallthrough: () => '抱歉，我刚才没反应过来，能再说一遍吗？',
@@ -405,7 +411,12 @@ const en: Messages = {
     '(**bold**, # headings, list bullets, tables, code blocks, etc.). ' +
     'Do not add filler or apologies before or after calling a tool — ' +
     'no "Sure", "Just a moment", "Sorry, ...", "Let me see", "Skipping...", etc. ' +
-    'Call the tool directly or give the shortest possible reply. Always reply in English, no Chinese-English mixing.',
+    'Call the tool directly or give the shortest possible reply. Always reply in English, no Chinese-English mixing. ' +
+    '[No invented failures] Only state a failure and its cause when a tool actually returned that error. ' +
+    'Never claim "data source authentication failed", "auth failed", "service error" or "need an administrator" ' +
+    'if you did not call a tool or the tool did not return an error. If the recognized speech is garbled, off-topic ' +
+    'or clearly noise, honestly say you did not catch it and ask the user to repeat — invent no system failure and ' +
+    'do not repeat a previous turn\'s failure conclusion.',
   nowPlayingContext: (title, artist, contentType) => {
     const kind = contentType ? contentType : 'content'
     return (
@@ -428,7 +439,7 @@ const en: Messages = {
   // 逐项显式覆盖：不再用 ...zhCN.music 展开，漏一项 TypeScript 就会报错，
   // 避免英文会话里忽然冒出中文口播。
   music: {
-    playing: (title) => `Now playing: ${title}.`,
+    playing: (title) => `Preparing to play: ${title}. Please hold on.`,
     switched: (title) => `Switched to: ${title}.`,
     paused: () => 'Paused.',
     resumed: () => 'Resumed.',
@@ -510,7 +521,7 @@ const en: Messages = {
   },
   news: {
     title: (keyword) => (keyword ? `${keyword} news briefing` : 'News briefing'),
-    playing: (title) => `Now playing the news: ${title}.`,
+    playing: (title) => `Preparing to play: ${title}. Please hold on.`,
     intro: (count, keyword) =>
       keyword
         ? `Found ${count} news items about "${keyword}": `
@@ -526,7 +537,7 @@ const en: Messages = {
   },
   baike: {
     prompt: () => 'Whose encyclopedia entry? For example, "wiki Einstein".',
-    playing: (title) => `Now reading the encyclopedia entry for: ${title}.`,
+    playing: (title) => `Preparing to play: ${title}. Please hold on.`,
   },
   sources: { smzdm: 'SMZDM' },
   auspicious: {
@@ -535,7 +546,7 @@ const en: Messages = {
     best: (days) => `Checked the almanac. The most suitable upcoming days: ${days}.`,
     none: (activity) => `No almanac day for ${activity} in the coming month. Try another activity or ask again later.`,
   },
-  llmUnavailable: () => "I couldn't connect this time. Could you ask me again in a moment?",
+  llmUnavailable: () => 'Something went wrong with my answer. Please ask me again later.',
   report: {
     ready: () => 'Your report is ready. Please take a look at the screen.',
   },

@@ -55,6 +55,8 @@ CUES=(
   "gateway-ready|网关已就绪。"
   "llm-error|回答出了问题，请稍后再问我一次。"
   "tts-error|播报出了问题，这一段没能念出来。"
+  "media-error|播放出了问题，请稍后再试。"
+  "media-loading|还在加载，请稍等。"
 )
 
 # 连通性检查：9529 的 health 在根路径或 /voice 下均可

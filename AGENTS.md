@@ -13,6 +13,31 @@
 - **播报 = TTS 播报**：助手把文字合成语音念出来（`tts.start` → 原生 AudioTrack/AudioQueue 播放 PCM）。对应 `stopTts()`。
 - **播放 = 媒体内容播放**：新闻、百科、诗词、音乐等非 TTS 的音频/音轨（`media.play` → `InnerAudioContext` 或 `audioPath` 本地文件）。对应 `stopMusic()`（`musicPlayer.ts` 的 `ctx`）。
 - 两者是**完全独立的音频通道**。用户说"播报停了但播放没停"= TTS 停了但媒体还在放；"命中后播报停止、播放也停止"要求两条都停。排查/改动时必须指明是哪一条，不可混用。
+  - **用户 2026-11-29 再确认**：「播报是文字播放（TTS 念文字），播放是音频播放（InnerAudioContext 媒体音轨）」。所以"播报压低播放"= TTS 播报时压低 InnerAudioContext 音量（`duckMusic` 压的对象正是媒体，没搞反）；"说话压低播报和播放"= 压 TTS(AudioQueue) + 压媒体(InnerAudioContext) 两条都压。术语不可混用。
+- **播报文案统一（用户 2026-11-28 明确定稿，反复提过，不可违背）：TTS 语音播报 与 助手框显示 必须是同一句**。点播四类内容（新闻/音乐/百科/诗词）时，TTS confirm 和助手框都统一为「正在准备为你播放：{title}，请稍等。」（`media.preparing`）——不是「正在为你播报/播放：{title}。」。改一处必须同步另一处：网关各 skill 的 `i18n.playing`（news/baike/edu/music + 网关 i18n.ts）与前端 `messages.ts` 的 `media.preparing` 保持一致。中英文都要统一（en: `Preparing to play: {title}. Please hold on.`）。
+
+- **音量避让优先级（用户 2026-11-28 反复强调、明确定稿，不可违背）：说话 > 播报 > 播放**。用户原话："说话压低播报，播报压低播放""说话也压低播放""说话压低它们是基于开口避让的开关，播报压低播放是固定的"。逐条：
+  - **播报压低播放 = 固定**：TTS 播报期(`tts.start`)压低媒体播放，前端 `duckMusic(true)`，**不受任何开关控制**，始终生效；播报结束 `onPlaybackSettled` 恢复。幅度走设置页「避让音量大小」档位 `duckLevel`，不写死。
+  - **说话压低播报+播放 = 受「开口避让」开关(`interruptDuck`)控制**：检测到开口(rms>阈值)时，① 压低 TTS 自己（原生 AudioQueue duck，否则 TTS 外放盖住唤醒词、KWS 命不中）② 经 `onVoiceActivity` 回调通知前端 `duckForVoice` 压低媒体。开关关则完全不压、播报音量恒定。**检测窗口必须覆盖播报期(`_playRunning`)和媒体播放期(`_mediaPlaying`)**——两种场景都会喊词打断。幅度走 `duckVolume` 配置，阈值/释放窗走 `duckVoiceThreshold`/`duckReleaseMs`，都不写死。
+  - **所有压低强度都受「避让音量大小」(`duckLevel`) 配置控制（用户 2026-11-28 追加定稿）**：播报压播放、说话压播放走前端 `duckFactor()`（读 `duckLevel`）；说话压播报走原生 `_duckVolume`（由 `setDuckConfig(DUCK_LEVEL_PERCENT[duckLevel])` 下发）。三处一律读配置、绝不写死 0.35 或其它字面量。档位 light=50%/medium=35%/heavy=20%。
+  - **只有播放时媒体保持正常音量**（不要按 `playing` 全程压低媒体，用户明确否掉过）。
+  - **播报完→媒体开始播放后的状态：插话开关关闭时必须是「待唤醒」**（用户 2026-11-28 追加）：`onPlaybackSettled` 里 `bargeIn!==true && media.playing && queue=0 && state=listening` → `dispatch(CANCEL)` 进 standby。但 `doneToListeningTimer` 1s 后把 phase 回落成 listening，界面 `hint` 的 `case 'listening'` 原来无条件显示「正在听」——必须加 `appConfig.general.bargeIn !== true && (state==='standby'||'idle')` 才返回 `hint.standby`；phase 胶囊同理在插话关+standby 时隐藏。**插话开关打开时保持「正在听」**（边播边听）。
+  - **KWS 命中「你好小熊」= 最高优先级**，必须 `stopMusic()`+`stopTts()` **两条都停**（硬要求"必须打断一切"），不受任何 duck 影响。
+  - **关键坑（反复踩）**：`onVoiceActivity` 回调必须注册在**真正跑 KWS 的原生实例**上——即 `core/wake/providers/native.ts` 的 `bind()`（和 `onWake` 同一个 instance）。曾错误地在 `appCapture.ts` 的另一个 `requireNativePlugin('app-product-wake')` 实例上注册，回调永远不来、开口 duck 从不触发。**别在 appCapture 注册这个回调。**
+  - **iOS 声学限制**：新闻走 `InnerAudioContext`，系统 VPIO AEC 拿不到它的参考信号、消不掉回声；KWS 喂原始帧，媒体大音量时新闻声淹没唤醒词 → 静止能唤醒、播放时命不中。故必须靠"说话压低播报+播放"给 KWS 让出干净声学通道。这是打断的必要条件，不是可选优化。
+  - **AEC 强制常开、无开关（2026-11-29 真机定稿，覆盖此前"播报期关 AEC"的旧记录）**：用户原话"AEC开关是开启的啊，是不是AEC是必须的，如果是必须的就强制开启，不用设置开关了"。**AEC 是必须的**：没有 AEC 时播报/播放的外放声直接被麦克风收回，rms 开口检测把**自己的声音**当人声 → 播报自己压低自己（真机铁证：没人说话播报音量也在 0.70↔0.175 反复跳）。两端一律常开、设置页不提供开关（iOS `setAecUserEnabled:` 忽略入参恒 YES；Android 同）。
+    - **iOS 正确开关是 `AVAudioEngine` 的 `setVoiceProcessingEnabled:`，不是 AU 属性**：旧的 `AudioUnitSetProperty(inputNode.audioUnit, kAUVoiceIOProperty_BypassVoiceProcessing, ...)` 真机恒返回 `setOS=-10879`（`kAudioUnitErr_InvalidProperty`，该节点根本不是 VPIO 单元）→ **AEC 从来没生效过**。`setVoiceProcessingEnabled:` 必须在 `installTapOnBus` **之前**调用（会改变 inputNode 输出格式），日志 `AEC setVoiceProcessingEnabled=1 ok=1 now=1` 即生效。
+    - **⚠️ iOS 禁止再叠任何软件 AEC（用户 2026-11-29 明确："ios 不能软件AEC"）**：`KwsAec`（NLMS）已整类删除。真机对照铁证——VPIO 打开后播报期 `raw`（麦克风原始能量）只有 `0.0000~0.0049`，**系统 AEC 已经把我们 AudioQueue 的播报回声消干净了**；再叠一层自研 NLMS，在输入≈0 时会反相相加凭空造出 `0.0086` 的能量，反而成为"自己压低自己"的源头。检测/KWS 一律直接用原始帧。
+    - **播报期绝不关 AEC**：Android 曾 `startPlayback` 里 `setAecEnabled(false)`、iOS 曾 `applyAecBypass` 播报期 bypass，理由都是"躲开双讲抑制"；代价是回声全进麦克风、自触发 duck。现已全部删除。
+    - **开口阈值必须高于播报期底噪**：真机实测播报期底噪 0.0000~0.0049、非播报期真人说话 0.046~0.062，故 `DUCK_SENSITIVITY_RMS` = high 0.010 / medium 0.016 / low 0.025。旧值 0.003/0.005/0.008 落在底噪里，必然自激振荡。
+  - **iOS TTS 音量必须用 PCM 缩放，`kAudioQueueParam_Volume` 不生效（2026-11-29 真机铁证）**：`AudioQueueSetParameter(_ttsQueue, kAudioQueueParam_Volume, x)` 返回 `os=0` 但**听感完全不变**（设 0.35 与设 0.09 用户都听不出差别）——"说话压低播报"此前因此从未真正发生。正确做法：`_ttsGain`（volatile float）在 `fillTtsBuffer:` 里对 int16 采样逐样本相乘（只衰减、不削波，24k 单声道 100ms/4800 样本开销可忽略）。起播 `_ttsGain = _basePlaybackVolume`（设置页基础播报音量，缺省 0.70）；检测到开口 → `_ttsGain = _duckVolume * 0.5f`（约 -12dB，听感明显）；人声窗过 → 回 `_basePlaybackVolume`。Android 的 `AudioTrack.setVolume()` 本身有效，只需把 duck 目标改成 `duckVolume * 0.5f` 对齐。
+  - **KWS 只能"整词命中"，不能判断"有人开口"（2026-11-29 用户追问后确认）**：sherpa-onnx KeywordSpotter 只有完整命中「你好小熊」的回调，**没有 partial/说到一半的中间态**。所以"判断有没有人说话"只能用 rms 能量检测（一开口就压低，给 KWS 让出信噪比），KWS 只负责最终确认打断。两者互补，不可互相替代。
+  - **开口避让强制开启、无开关（用户 2026-11-29 最终定稿，覆盖上面所有"受 interruptDuck 开关控制"的旧记录）**：用户原话"所有开口避让是必须的，一定要开启，没必要有开关，一定是开启的"。说话压低播报+播放永远生效，不看 `interruptDuck`/`_duckEnabled`；设置页「开口避让」开关无意义（可移除/恒开）。播报压低播放同理固定。以本条为准。
+  - **播报起播音量 = 设置页基础播报音量（2026-11-29 定稿，取代"温和档"旧做法）**：`ensureTtsQueue` 起播时 `_baseDucked = NO`、`_ttsGain = _basePlaybackVolume`（缺省 0.70），不再起播就压到 duckVolume——因为"说话压低"现在是真的（PCM 缩放），不需要靠整体小声来给 KWS 让路。检测到开口才压到 `duckVolume*0.5`，人声窗过恢复。`_duckVolume` 走避让音量配置、不写死。
+
+  - **⚠️ 别用每秒 sendText 做原生诊断（2026-11-29 惨痛教训）**：为定位"避让没触发"加了每秒经 `_pcmUploader sendText` 直发 `NATIVE-VOICE` 诊断（3 分钟 846 条），结果**诊断本身成了 bug**——每秒一条 WS 文本帧占满 `_pcmUploader` 连接/主线程，把 KWS 喂帧挤掉。真机铁证：KWS 命中发生在诊断开始**之前**，诊断开始后全程不命中（喊词被 ASR 识别成「嗯。」噪声）。已删除，禁止再加回。需要原生诊断用低频（如状态变化时才发）或独立通道，绝不能每秒刷。
+
+  - **打断失败的确定性根因（2026-11-29 真机日志锁定）**：`media.play` 带 `duck=true` 起播时媒体被压低，但**播报结束 `setPhaseDone` 第144行 + `onPlaybackSettled` 第474行的 `duckMusic(false)` 把 duck 清了 → 媒体恢复满音量 → KWS 被新闻声淹没 → 命不中 → 打断不了**。日志铁证：`01:26:50 media.play duck=true` → `01:27:02 PB-WAIT-DONE` 后 `duckMusic(false)` → 媒体满音量 → 后续喊词 KWS 全不命中。修复：媒体在播时播报结束**不要清 ttsDucked**，保持媒体压低让 KWS 能持续听到喊词。另外 KWS partial 提前压低**不可行**——sherpa-onnx 关键词检测（KwsEngine.m）只在识别完整词后回调、无中间 token。开口 rms 检测也分不开新闻声与人声（诊断 rms 0.0001~0.01 全低于阈值 0.02）——别再走这两条路。
 
 H5 **仅开发阶段调试用**（当前在 `:5173` 上验证 UI 与链路），保留可编译与最小降级即可。微信小程序与 HarmonyOS **确定不支持**，不要为它们增加分支或降级逻辑。
 

@@ -63,7 +63,13 @@ const DEFAULTS = {
   // 避免说话中途一停顿就被切断（用户反馈"只识别前一段"）。注意定稿时机主要由 endpointMs 决定，
   // hangoverMs 只控制静音帧是否继续喂给 ASR，因此要尽量容忍思考停顿需同时把 endpointMs 调大。
   hangoverMs: 800,
-  prerollMs: 600,
+  // 前置回溯窗口：VAD 确认开口时把这批帧无条件喂给 ASR（首字保护）。
+  // 2026-11-28 真机铁证「统计一下年级和班级的数量」丢"统计"：清辅音"统(t)"起音
+  // RMS 只有 0.003（远低于 absFloor 0.008），VAD 一直不触发，等"各年级"(0.014)才确认，
+  // 此时 600ms preroll 只剩最后 360ms（prerollFrames=18），"统计一下"已被滑窗冲掉。
+  // 加长到 1500ms 覆盖完整低能量起音（"统计一下"约 0.8s），首字不再丢。
+  // 增大不会引入误触发：preroll 只在 VAD 已确认真人说话后才使用（首字保护）。
+  prerollMs: 1500,
   riseRate: 0.05,
   fallRate: 0.3,
   // 绝对能量下限：实测近场说话 RMS 0.01~0.11（中位0.03），远场背景声/杂音 <0.004。
@@ -186,6 +192,20 @@ export class EnergyVad {
     this.lastVoicedAt = 0
     this.preroll = []
     this.prerollSize = 0
+  }
+
+  /**
+   * 会话开始时的 reset：只清状态机，保留已缓存的前置帧。
+   * 【2026-11-28 真机铁证】唤醒后立刻说「统计一下年级和班级的数量」，清辅音"统"起音
+   * 能量≈0.003，VAD 尚未确认开口；此时 session.start 的普通 reset() 把已经缓存的这几帧
+   * 全清掉，等 VAD 靠"各年级"(0.014)确认开口时 prerollFrames 只剩 2，"统计"已被吞。
+   * 会话开始用本方法保留 preroll，唤醒瞬间已在路上的音频帧不丢。
+   */
+  resetForSessionStart(): void {
+    this.inSpeech = false
+    this.voicedRun = 0
+    this.lastVoicedAt = 0
+    // 故意不清 preroll / prerollSize
   }
 
   /** 只在静音帧上更新底噪：语音帧会把底噪抬高，导致后面越判越迟钝。 */

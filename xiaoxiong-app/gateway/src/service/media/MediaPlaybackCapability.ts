@@ -176,6 +176,9 @@ export class MediaPlaybackCapability {
       ...(asset.source ? { source: asset.source } : {}),
       ...(asset.cover ? { cover: asset.cover } : {}),
       ...(asset.loop && asset.loop > 1 ? { loop: asset.loop } : {}),
+      // 【2026-11-28】有确认句 TTS 在播：通知前端起播时先压低媒体音量、给播报让路，
+      // 播完 by duckMusic(false) 恢复。避免媒体满音量启动与 TTS 抢音频焦点/盖住播报。
+      ...(opts.confirm ? { duck: true } : {}),
     })
 
     // 字幕在 play 之后下发，只属于刚才这条内容；无字幕就清状态（客户端已在 play 时清掉显示）。

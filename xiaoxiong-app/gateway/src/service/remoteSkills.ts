@@ -9,6 +9,7 @@
  * 失败降级：任一环节失败只记日志、返回空列表，绝不影响助手其余能力；按 retryCount 重试。
  */
 import { bargeDiag } from '../diagLog'
+import { withRetry } from '../retry'
 
 export interface RemoteSkill {
   name: string
@@ -42,42 +43,30 @@ export async function fetchRemoteSkills(
   if (!root) return { skills: [], error: '未配置服务地址' }
   const retries = Number.isInteger(retryCount) && retryCount >= 0 && retryCount <= 10 ? retryCount : 2
 
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const list = await getJson(`${root}/skills`, apiKey) as { skills?: Array<{ name?: string; description?: string }> }
-      const items = (list?.skills ?? []).filter(
-        (s): s is { name: string; description: string } => typeof s?.name === 'string' && !!s.name
-      )
-      const skills: RemoteSkill[] = []
-      for (const s of items) {
-        try {
-          const detail = await getJson(`${root}/skills/${encodeURIComponent(s.name)}`, apiKey) as {
-            name?: string; description?: string; content?: string
-          }
-          skills.push({
-            name: detail?.name ?? s.name,
-            description: (detail?.description ?? s.description ?? '').trim(),
-            content: (detail?.content ?? '').trim(),
-          })
-        } catch (e) {
-          bargeDiag(`SKILL-DETAIL-FAIL name=${s.name} err=${(e as Error).message}`)
+  const r = await withRetry(async (attempt) => {
+    const list = await getJson(`${root}/skills`, apiKey) as { skills?: Array<{ name?: string; description?: string }> }
+    const items = (list?.skills ?? []).filter(
+      (s): s is { name: string; description: string } => typeof s?.name === 'string' && !!s.name
+    )
+    const skills: RemoteSkill[] = []
+    for (const s of items) {
+      try {
+        const detail = await getJson(`${root}/skills/${encodeURIComponent(s.name)}`, apiKey) as {
+          name?: string; description?: string; content?: string
         }
-      }
-      bargeDiag(`SKILL-FETCH ok n=${skills.length} attempt=${attempt}`)
-      return { skills }
-    } catch (e) {
-      const err = (e as Error).message
-      if (attempt < retries) {
-        const backoff = Math.min(500 * 2 ** attempt, 5000)
-        bargeDiag(`SKILL-RETRY attempt=${attempt + 1}/${retries} backoff=${backoff}ms err=${err}`)
-        await new Promise((r) => setTimeout(r, backoff))
-      } else {
-        bargeDiag(`SKILL-FETCH fail attempts=${attempt + 1} err=${err}`)
-        return { skills: [], error: err }
+        skills.push({
+          name: detail?.name ?? s.name,
+          description: (detail?.description ?? s.description ?? '').trim(),
+          content: (detail?.content ?? '').trim(),
+        })
+      } catch (e) {
+        bargeDiag(`SKILL-DETAIL-FAIL name=${s.name} err=${(e as Error).message}`)
       }
     }
-  }
-  return { skills: [], error: 'unreachable' }
+    bargeDiag(`SKILL-FETCH ok n=${skills.length} attempt=${attempt}`)
+    return skills
+  }, { label: 'SKILL', maxAttempts: retries })
+  return r.error ? { skills: [], error: r.error } : { skills: r.value ?? [] }
 }
 
 /**

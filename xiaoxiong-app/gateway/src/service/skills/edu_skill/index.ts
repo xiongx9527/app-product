@@ -77,6 +77,8 @@ function makePoemSkill(ctx: SkillContext, query: PoemQuery): Skill {
           title: entry.title,
           source: 'tts',
           ...(audioPath ? { audioPath } : {}),
+          // 确认句 TTS 与媒体同启抢焦点：媒体起播即压低给播报让路，播报结束恢复。
+          duck: true,
         })
         ctx.rememberTtsMedia?.({ url: entry.audioUrl, title: entry.title, ...(audioPath ? { audioPath } : {}), lines })
       }

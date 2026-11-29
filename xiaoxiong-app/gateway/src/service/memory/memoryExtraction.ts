@@ -4,6 +4,7 @@ import { Toolkit as ToolkitImpl } from '@agentscope-ai/agentscope/tool'
 import type { Lang } from '../../protocol'
 import type { LlmConfig } from '../../config'
 import type { MemoryEntry } from '../dataService'
+import { canClassify } from '../skills/preference_skill/preferenceCategory'
 import { messages } from '../../i18n'
 
 /** 一条被抽取/合并出的记忆：话题标签 + 精炼内容。 */
@@ -72,7 +73,9 @@ export function parseExtractorInput(input: string | undefined): ExtractedMemory[
     if (!Array.isArray(entries)) return []
     return entries
       .map((e) => ({ key: (e?.key ?? '').trim(), value: (e?.value ?? '').trim() }))
-      .filter((e) => e.value && isValidMemoryKey(e.key))
+      // key 合法还不够：value 必须能归入明确类别。分不了类的（如「年级和班级的数量」
+      // 这种被 ASR 错听成「记下……」的问数请求）不进长期记忆，也不口播「已记下」。
+      .filter((e) => e.value && isValidMemoryKey(e.key) && canClassify(e.value))
   } catch {
     return []
   }

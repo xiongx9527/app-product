@@ -17,7 +17,7 @@ import { MediaControl, detectVolumeCommand, detectSubtitleCommand, detectPlayMod
 import { cacheExternalAudio, getCachedAudioDuration, type MediaFetcher } from './media/mediaCache'
 import { messages } from '../i18n'
 import { TIMEOUT_DEFAULTS, resolveSessionTimeouts, type ResolvedTimeouts } from '../timeouts'
-import { isNoise, isForeignNoise, resemblesSpoken, stripTrailingEcho, pcmRms } from '../asr/noiseFilter'
+import { isNoise, isForeignNoise, resemblesSpoken, stripTrailingEcho, pcmRms, pcmZcr } from '../asr/noiseFilter'
 import { ABS_FLOOR_RMS } from '../vad/energyVad'
 import { AsrCorrector, type CorrectionEntry } from './asr/asrCorrector'
 import type { CorrectionSyncer } from './asrCorrectionSync'
@@ -71,6 +71,16 @@ const DEFAULT_CONSOLIDATE_EVERY = 5
 const ECHO_TEXT_MAX_RMS = 0.012
 
 /**
+ * VAD 确认开口（started）时，preroll 前置帧喂给 ASR 的最低能量门槛。
+ * 【2026-11-28 真机铁证】"统计"清辅音起音 rms≈0.003（低于 ABS_FLOOR 0.008），
+ * 必须保留它首字才不丢；但 preroll 里 rms≈0.001 的纯静音底噪帧若也一股脑喂给
+ * SenseVoice，会脑补出「我/嗯」幻觉、且音频越长处理越慢（出字 11s）。
+ * 取 0.002：留住 0.003 的起音、挡掉 0.001 的底噪。仅用于 started 的 preroll 补喂；
+ * 常规帧仍用 ABS_FLOOR_RMS(0.008) 挡远场杂音。
+ */
+const PREROLL_MIN_RMS = 0.002
+
+/**
  * 真人会用的极短应答/单字指令（配合 VAD 幻觉二级判断）。这些单字虽然 VAD 语音短，
  * 但是有意义的用户输入，不能当打嗝幻觉丢弃。与 isNoise 的 FILLERS（无语义语气词）不同——
  * 这里是「有语义的单字」，宁可放行交给下游，也不误杀。
@@ -108,6 +118,8 @@ export interface VoiceSessionDeps {
     mcpServers?: McpServerConfig[],
     /** MCP 连接失败重试次数（0=不重试，缺省 2）：注册 MCP server 时按此重连。 */
     mcpRetryCount?: number,
+    /** MCP session 定时探活间隔（毫秒，缺省 30s）：失效自动重连。 */
+    mcpSessionCheckMs?: number,
     autoLearnEngine?: AutoLearnEngine,
     promptAddon?: string,
     getDetailContext?: () => DetailContext | null,
@@ -232,6 +244,10 @@ export class VoiceSessionService {
   private lastVoicedAtMs = 0
   /** 上次下发过的 partial 文本：仅新文本才续期端点，重复文本不算"还在出字"。 */
   private lastAsrPartialText = ''
+  /** 【2026-11-27】本轮是否已有成功定稿（非空文本已下发给 LLM）。用于拦「重复定稿」：
+   *  真机铁证 14:00:55 成功定稿「统计下各年级的班级数量。」进了问数，14:00:56 又来一次空定稿，
+   *  G 兜底误判 noSpeech 播「没听清」——字都出来了却说没听清。已有成功定稿时空定稿直接静默丢弃。 */
+  private roundHadFinalText = false
   /** 会话级时间预算（设置页「超时设置」下发，已按范围收敛）；缺省用 timeouts.ts 默认值。 */
   private timeouts: ResolvedTimeouts = resolveSessionTimeouts()
   private lang: Lang = 'zh-CN'
@@ -308,6 +324,8 @@ export class VoiceSessionService {
   private mcpServers: McpServerConfig[] = []
   /** MCP 连接失败重试次数（设置页可配，0=不重试，缺省 2）：传给 agentFactory 注册时重连。 */
   private mcpRetryCount = 2
+  /** MCP session 定时探活间隔（毫秒），缺省 30s：服务端重启后 session 失效靠它自动发现并重连。 */
+  private mcpSessionCheckMs = 30000
   /** 【2026-11-27】远端 Skill 动态加载：设置页开关 + 重试次数（来自 session.start.skill）。 */
   private skillEnabled = true
   private skillRetryCount = 2
@@ -485,6 +503,10 @@ export class VoiceSessionService {
         const rawRetry = Number(msg.mcp?.retryCount)
         this.mcpRetryCount = Number.isInteger(rawRetry) && rawRetry >= 0 && rawRetry <= 10
           ? rawRetry : 2
+        // session 探活间隔：5s~300s，缺省 30s；越界/非法回落默认。
+        const rawCheck = Number(msg.mcp?.sessionCheckMs)
+        this.mcpSessionCheckMs = Number.isFinite(rawCheck) && rawCheck >= 5000 && rawCheck <= 300000
+          ? rawCheck : 30000
         // Skill 动态加载配置（设置页「Skill 设置」）：开关缺省 true，重试次数 0-10 缺省 2。
         this.skillEnabled = msg.skill?.enabled !== false
         const rawSkillRetry = Number(msg.skill?.retryCount)
@@ -1170,6 +1192,10 @@ export class VoiceSessionService {
 
   handleBinary(chunk: Uint8Array): void {
     if (!this.active) return
+    // 【边界防护】session.start 异步建 asr（含 await loadRemoteSkillAddon），WS 连上后
+    // 音频帧可能先于 asr 实例到达（真机/测试都偶发），此时 asr 未初始化必须早退，否则
+    // this.asr.push 抛 TypeError 打断整条帧链、导致后续音频全丢。
+    if (!this.asr) return
     // 本帧 RMS（供 duck 触发与诊断共用）；复用 noiseFilter 的 pcmRms，避免重复实现
     const frameRms = pcmRms(chunk)
     // 【2026-11-23 根治 iOS CPU 超限被杀】播报期 iOS 上行全是全 0 静音帧
@@ -1269,7 +1295,15 @@ export class VoiceSessionService {
       const rmsSeq = vad.frames.map((f) => pcmRms(f))
       const aboveFloor = rmsSeq.filter((r) => r >= ABS_FLOOR_RMS).length
       const seq = rmsSeq.slice(0, 16).map((r) => r.toFixed(3)).join(',')
-      bargeDiag(`VAD-START prerollFrames=${vad.frames.length} aboveFloor=${aboveFloor} curRms=${frameRms.toFixed(4)} rmsSeq=[${seq}]`)
+      // 【2026-11-27·语音判定诊断】只看有声帧的 ZCR（静音帧的 ZCR 被底噪主导、无意义）。
+      // 真人浊音 ~0.1、噪声/咳嗽 0.18~0.5（19529 后端用 0.22 门控）。这条常驻日志用于判定
+      // 反复误触发的 0.009 底噪尖峰到底是噪声（高 ZCR→可加门控）还是轻声（低 ZCR→不能加）。
+      const zcrSeq = vad.frames
+        .filter((f) => pcmRms(f) >= ABS_FLOOR_RMS)
+        .map((f) => pcmZcr(f))
+      const zcrAvg = zcrSeq.length ? zcrSeq.reduce((a, b) => a + b, 0) / zcrSeq.length : -1
+      const zcrStr = zcrSeq.slice(0, 8).map((z) => z.toFixed(3)).join(',')
+      bargeDiag(`VAD-START prerollFrames=${vad.frames.length} aboveFloor=${aboveFloor} curRms=${frameRms.toFixed(4)} zcr=${zcrAvg.toFixed(3)} zcrSeq=[${zcrStr}] rmsSeq=[${seq}]`)
       // 【2026-11-27·A 快速出字】VAD 确认开口（早于 ASR 出字 0.8s+）：立刻告知客户端显示
       // 「正在识别」占位，让用户开口瞬间就有反馈，不再盯空屏等首个 partial（偶发上游 4s 时尤其明显）。
       // 一轮只发一次；定稿/取消/新一轮由 speechStartSent=false 复位。
@@ -1280,12 +1314,13 @@ export class VoiceSessionService {
       }
     }
     for (const frame of vad.frames) {
-      // 【首字保护】started 时 vad.frames 是刚确认开口时补喂的整段 preroll（前置 ~600ms）。
-      // 首字起音渐强、辅音段能量低，常低于绝对下限 0.008；若 preroll 逐帧再过一遍
-      // ABS_FLOOR_RMS，首几个字就被滤掉（用户「首几个字容易丢」）。此时 VAD 已用后续
-      // 连续 voiced 帧确认过这是真人说话，整段 preroll 应无条件喂给 ASR。
-      // 常规帧（非 started）仍过下限，挡掉句间混进的远场背景声/杂音。
-      if (!vad.started && pcmRms(frame) < ABS_FLOOR_RMS) continue
+      // 【首字保护 + 底噪过滤】started 时 vad.frames 是刚确认开口补喂的整段 preroll。
+      // 首字起音渐强、辅音段能量低（"统"≈0.003 < ABS_FLOOR 0.008），过 ABS_FLOOR 会丢首字；
+      // 但 preroll 里 rms≈0.001 的纯静音底噪帧若全喂给 SenseVoice，会脑补「我/嗯」幻觉、
+      // 且音频越长处理越慢。故 started 时用更低的 PREROLL_MIN_RMS(0.002)：留起音、挡底噪。
+      // 常规帧（非 started）仍过 ABS_FLOOR_RMS(0.008)，挡句间远场背景声/杂音。
+      const minRms = vad.started ? PREROLL_MIN_RMS : ABS_FLOOR_RMS
+      if (pcmRms(frame) < minRms) continue
       void this.asr.push(frame)
         .then((partial) => {
           // 临时诊断：记录每一条 ASR 返回的草稿原文与过滤决策
@@ -1460,16 +1495,20 @@ export class VoiceSessionService {
   /** 上次「识别失败」提示时间：30s 节流，避免连环失败时提示音刷屏。 */
   private lastAsrFailNoticeAt = 0
 
-  /** ASR 上游出错/超时的兜底提示：下发 asr-error 提示音（客户端本地播「没听清，再说一遍」）。 */
-  private notifyAsrFailed(): void {
+  /** ASR 上游出错/超时的兜底提示：下发 asr-error 提示音（客户端本地播「没听清，再说一遍」）。
+   *  noSpeech=true 表示「没有任何 partial、是静音/噪声误触发」：客户端据此快速回待唤醒，
+   *  绕过提示音节流（它不是打扰用户的提示，而是纠正误触发的状态）。 */
+  private notifyAsrFailed(noSpeech = false): void {
     // 待唤醒态（wake）用户还没开口对话，ASR 失败不该反复播「没听清，请重新说一遍」打扰用户。
     // P1 接入端侧 KWS 后 wake 态不再调 ASR，这条路径自然消失；当前先挡住误播。
     if (this.mode === 'wake') return
     const now = Date.now()
-    bargeDiag(`ASR-FAIL-CUE throttled=${now - this.lastAsrFailNoticeAt < TIMEOUT_DEFAULTS.asrFailNoticeThrottleMs} pb=${this.playbackPending} proc=${this.processing} queue=${this.queue.length}`)
-    if (now - this.lastAsrFailNoticeAt < TIMEOUT_DEFAULTS.asrFailNoticeThrottleMs) return
+    const throttled = now - this.lastAsrFailNoticeAt < TIMEOUT_DEFAULTS.asrFailNoticeThrottleMs
+    bargeDiag(`ASR-FAIL-CUE noSpeech=${noSpeech} throttled=${throttled} pb=${this.playbackPending} proc=${this.processing} queue=${this.queue.length}`)
+    // 无语音误触发：必须每次都下发（快速回待唤醒的状态修正），不受提示音节流限制。
+    if (throttled && !noSpeech) return
     this.lastAsrFailNoticeAt = now
-    this.deps.send({ type: 'client.cue', cue: 'asr-error' })
+    this.deps.send({ type: 'client.cue', cue: 'asr-error', noSpeech })
   }
 
   /**
@@ -1533,6 +1572,9 @@ export class VoiceSessionService {
     this.lastVoicedAtMs = 0
     this.lastAsrPartialText = ''
     this.forcedFinalizeThisTurn = false
+    // 【重复定稿防护】标记为「本轮已有成功定稿」，后续若兜底 timer 再触发一次空定稿，
+    // 会在上面的 ASR-DUP-EMPTY-DROP 分支静默丢弃，不再误播「没听清」。
+    this.roundHadFinalText = true
     // 新一轮真实定稿：清报表签名去重，允许「再查一次」重新播报口播
     this.lastReportSig = ''
     // 【2026-11-24 砍插话】删 bargeInDuringPlayback 标志的读取/清除（插话已砍）。
@@ -1561,12 +1603,21 @@ export class VoiceSessionService {
       + ` vd=${this.asr.speechDuration ?? -1} rms=${(this.asr.lastRms ?? -1).toFixed(4)}`
     )
     if (!text || isNoise(text) || isForeignNoise(text, this.lang)) {
+      // 【2026-11-27 重复定稿修复】本轮已有成功定稿（字都出来了、正在问数）：这次空定稿是
+      // 多余的兜底 timer 重复触发，静默丢弃——绝不能再播「没听清」或快速回待唤醒打断。
+      if (this.roundHadFinalText) {
+        bargeDiag(`ASR-DUP-EMPTY-DROP hadFinal=true text="${text}" -> silent（本轮已定稿）`)
+        return
+      }
       // 【2026-11-27 真机修复】定稿为空/噪声：无论此前有没有 partial 都要给反馈。
       // 此前只在有 partial 时发 cue，但「上游全失败」时 partial 也全失败、lastAsrPartialText 为空，
       // 导致用户说了话却完全没提示（真机铁证：partial/final 全 FAILED + FINAL text="" 无任何 cue）。
       // 发 asr-error cue：客户端清草稿+重置 T1+播本地提示音，明确告知「没听清，请再说一遍」。
-      bargeDiag(`ASR-EMPTY-FINAL hadPartial=${!!this.lastAsrPartialText.trim()} -> asr-error`)
-      this.notifyAsrFailed()
+      // noSpeech=无 partial（静音/噪声误触发）→ 客户端快速回待唤醒，避免误触发循环卡死；
+      // 有 partial（用户真说了话但 ASR 空）→ 保留 T1 续期等下一句。
+      const hadPartial = !!this.lastAsrPartialText.trim()
+      bargeDiag(`ASR-EMPTY-FINAL hadPartial=${hadPartial} -> asr-error noSpeech=${!hadPartial}`)
+      this.notifyAsrFailed(!hadPartial)
       return
     }
 
@@ -1925,8 +1976,11 @@ export class VoiceSessionService {
     const resolve = this.playbackResolve
     if (!resolve) return
     if (this.playbackTimer) clearTimeout(this.playbackTimer)
-    // 24kHz/16bit/mono = 48000 字节/秒，再留 1.5 秒余量
-    const estimatedMs = (this.downlinkBytes / 48000) * 1000 + 1500
+    // 24kHz/16bit/mono = 48000 字节/秒。余量从 1.5s 提到 4s：确认句常被切成多段
+    // （"正在为你播报："+标题+"，请稍等。"），段间 TTS 合成 ttfb 实测可达 3.4s，
+    // 纯音频时长估算不含段间等待，余量太小会提前 fallback 补发 tts.idle → CANCEL
+    // 掐掉尚在收尾的播报（真机"播报没播完/打架"）。回执正常到达时 timer 已被清，零影响。
+    const estimatedMs = (this.downlinkBytes / 48000) * 1000 + 4000
     const waitMs = Math.max(2000, estimatedMs)
     bargeDiag(`PB-WAIT-ARM turn=${this.turn} downlink=${this.downlinkBytes} estimateMs=${waitMs}`)
     // 这是最准的「应该已播完」时刻：回执到这里还没来基本可判定丢失，补发 tts.idle（幂等）。
@@ -2197,6 +2251,10 @@ export class VoiceSessionService {
       // LLM 失败兜底改用本地 mp3 提示音，不再用 TTS 念 llmUnavailable 文本——
       // TTS 本身可能也坏了，用 TTS 兜底等于没有兜底。mp3 打包在客户端、不依赖网关/TTS。
       this.deps.send({ type: 'client.cue', cue: 'llm-error' })
+      // 【2026-11-27】助手框兜底文字：此前 catch 只发 llm.done 不发 llm.delta，
+      // 用户看到「还在想」→ llm.done 收尾 → 助手框空白、什么提示都没有（真机铁证：
+      // 问数工具全失败时）。补一句文本让助手框如实告知，不编造数据。
+      this.deps.send({ type: 'llm.delta', text: messages(this.lang).llmUnavailable() })
       // 没有 llm.done 前端会停在 thinking 态，补发一个让界面收尾（LLM_ERROR 路径不发）
       this.deps.send({ type: 'llm.done' })
       // 返回 false：本轮没产生 TTS 播报，runTurn 会 cancelPlaybackWait 立即推进队列下一条。
@@ -2379,8 +2437,9 @@ export class VoiceSessionService {
     setGlobalApiKey(voice?.apiKey ?? '')
     // 构造 skill 实例与提示词片段（首次 start；重武装复用，状态由 cancel/end 清）。
     this.ensureSkills()
-    // 远端 Skill（19529 /skills）动态加载：把服务端维护的指引追加进 systemPrompt，规则不在代码硬编码。
-    await this.loadRemoteSkillAddon(voice)
+    // 【2026-11-27 真机/测试铁证】asr/tts 实例必须在 await 之前建好：session.start 后
+    // 音频帧可能立刻到达（用户唤醒即开口 / 测试连发帧），若 asr 要等 loadRemoteSkillAddon
+    // 这个网络 await 才创建，帧会先到 → this.asr undefined → 抛 TypeError、后续音频全丢。
     // 按客户端设置展开三套能力配置并构建实例：地址 / 密钥 / 参数一律来自设置，
     // 不再读网关硬编码。每次 start 重建（重武装也重建，状态由 reset 清空，跨轮记忆不丢）。
     const resolved = this.deps.resolveVoice(voice, this.timeouts)
@@ -2398,8 +2457,12 @@ export class VoiceSessionService {
     this.echo.release()
     this.syncDuplex()
     this.asr.reset()
-    this.vad.reset()
+    this.vad.resetForSessionStart() // 保留唤醒后已缓存的起音帧，避免"统计一下"首字被清掉
+    this.roundHadFinalText = false // 会话重置：本轮成功定稿标志归零
     this.speechStartSent = false
+    // 远端 Skill（19529 /skills）动态加载：把服务端维护的指引追加进 systemPrompt，规则不在代码硬编码。
+    // 只影响 agent 的 systemPrompt（agent 在下面构造），放在 asr 就绪后，避免挡住上行帧。
+    await this.loadRemoteSkillAddon(voice)
 
     // 重新武装 vs 全新：agent 已存在即视为重武装。普通重唤醒/重连（来源未变）保留原 agent
     // （含本轮对话上下文，不丢）；仅当来源真的变了（如切到 DashScope）才重建 LLM 客户端，
@@ -2430,6 +2493,7 @@ export class VoiceSessionService {
             this.autoMemory,
             this.mcpServers,
             this.mcpRetryCount,
+            this.mcpSessionCheckMs,
             this.deps.correctionSyncer?.engine,
             this.skillPromptAddon,
             () => this.detailContext,
@@ -2479,6 +2543,7 @@ export class VoiceSessionService {
             this.autoMemory,
             this.mcpServers,
             this.mcpRetryCount,
+            this.mcpSessionCheckMs,
             this.deps.correctionSyncer?.engine,
             this.skillPromptAddon,
             () => this.detailContext,
@@ -2525,6 +2590,7 @@ export class VoiceSessionService {
     this.stopTtsWarmup()
     this.asr.reset()
     this.vad.reset()
+    this.roundHadFinalText = false // 会话重置：本轮成功定稿标志归零
     this.speechStartSent = false
   }
 
@@ -2569,6 +2635,7 @@ export class VoiceSessionService {
     this.stopTtsWarmup()
     this.asr.reset()
     this.vad.reset()
+    this.roundHadFinalText = false // 会话重置：本轮成功定稿标志归零
     this.speechStartSent = false
   }
 
@@ -2590,6 +2657,7 @@ export class VoiceSessionService {
     if (this.sessionRowId) this.deps.data.endSession(this.sessionRowId, Date.now())
     this.asr.reset()
     this.vad.reset()
+    this.roundHadFinalText = false // 会话重置：本轮成功定稿标志归零
     this.speechStartSent = false
     // 会话显式结束：关掉 MCP 客户端（stdio 子进程 / 网络连接）后销毁对话记忆，
     // 下次 start 视为全新会话（不再保留历史/候选）。
@@ -2614,6 +2682,7 @@ export class VoiceSessionService {
     this.stopTtsWarmup()
     this.asr.reset()
     this.vad.reset()
+    this.roundHadFinalText = false // 会话重置：本轮成功定稿标志归零
     this.speechStartSent = false
   }
 }

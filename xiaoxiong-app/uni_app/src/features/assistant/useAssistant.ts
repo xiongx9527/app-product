@@ -13,9 +13,11 @@ import {
   replayMusic,
   cycleLoop,
   duckMusic,
+  duckForVoice,
   seekMusic,
   setMusicVolume,
   musicState,
+  isPausedByUser,
 } from '@/core/audio/musicPlayer'
 import { playDownloadedMedia } from './mediaPlayback'
 import {
@@ -34,8 +36,8 @@ import {
   setAppPlaybackVolume,
   markPlaybackInFlight,
 } from '@/core/audio/appPlayback'
-import { isAppCaptureSupported, requestMicPermission, resumeAppCapture, setAppScreenOn, setMediaPlaying, setDuckConfig, setAecUserEnabled, startAppCapture, stopAppCapture } from '@/core/audio/appCapture'
-import { DUCK_LEVEL_PERCENT } from '@/core/config/constants'
+import { isAppCaptureSupported, requestMicPermission, resumeAppCapture, setAppScreenOn, setMediaPlaying, setDuckConfig, setDuckParams, setAecUserEnabled, startAppCapture, stopAppCapture } from '@/core/audio/appCapture'
+import { DUCK_LEVEL_PERCENT, DUCK_SENSITIVITY_RMS, DEFAULT_DUCK_SENSITIVITY, DEFAULT_DUCK_RELEASE_MS } from '@/core/config/constants'
 import { t } from '@/core/i18n'
 import { transition } from '@/core/assistant/stateMachine'
 import {
@@ -135,15 +137,23 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
         + ' speaking=' + isSpeaking.value)
     }
     diagPhase('DONE from=' + source)
+    // 【2026-11-28】真正的收尾统一兜底复位媒体 duck。setPhaseDone 只在终止路径被调用
+    // （llm-watchdog / 后台恢复 / onPlaybackSettled / llm.done / tts.stop / tts-error /
+    // cancelSession / interruptSpeech），不含 tts.end/tts.start 这类中间态，故此处复位安全；
+    // 避免 error/endSession 等路径清掉收尾定时器后 ducked 卡 true 导致媒体一直被压低。
+    // 【2026-11-29 打断一切】媒体在播时保持压低（否则恢复满音量→新闻声淹没唤醒词→KWS 命不中
+    // →打断不了播放）；媒体停时照常复位。这是"播报压低播放+你好小熊打断一切"的确定性前提。
+    if (!musicState.playing.value) duckMusic(false)
     phase.value = 'done'
     if (doneToListeningTimer) clearTimeout(doneToListeningTimer)
     doneToListeningTimer = setTimeout(() => {
       doneToListeningTimer = null
       // 本轮完成后停 1 秒 → 切回「正在听」（用户明确要的既有行为）。
-      // 条件：会话未结束（非 idle/standby）就切。收尾时 state 常是 confirming（T1 静默超时的
-      // 确认态），旧条件只认 listening 导致永远停 done「本轮完成」——放宽到 confirming 也切。
-      // 只有真正回到 standby/idle（会话退出）才不切——那时上行静音，显示「待唤醒」才对。
-      if (phase.value === 'done' && state.value !== 'idle' && state.value !== 'standby') {
+      // 【2026-11-28】无条件回落：旧条件 state!==standby/idle 导致待唤醒态直接播报
+      // （百科/新闻确认句）播完后 phase 永久卡 done，界面一直显示「本轮完成」。
+      // standby 时 mode==='wake' 仍静音上行，回落 listening 不会误开 ASR，显示层会据
+      // state=standby 显示「待唤醒」，故无条件回落安全。
+      if (phase.value === 'done') {
         phase.value = 'listening'
       }
     }, DONE_TO_LISTENING_MS)
@@ -442,6 +452,12 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
     }
   }
   /**
+   * 【2026-11-28】媒体播放失败提示的挂起标志：确认句 TTS 还在播时不播 mp3（会盖住播报、
+   * 表现为"播放出了问题提前响"），等播报收尾 onPlaybackSettled 后再播。写入方见 musicError watch。
+   */
+  let pendingMediaErrorCue = false
+
+  /**
    * TTS 播完（或兜底超时）后的统一收尾：复位播报状态、记回声窗口、发播完回执。
    * idle 回调与 12s 兜底共用；重复触发无害（复位幂等，网关回执侧 resolve 幂等）。
    */
@@ -458,13 +474,34 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
     // playRunning 由原生 idle polling 播空后自行复位（finishPlaybackFromIdle）。
     // 这里不再调 stopTts：WakeModule 非单例，前端 stopPlayback 打在另一个实例上是 no-op，
     // 且多句间隙可能误拆正在播的 AudioTrack。
-    duckMusic(false)
+    // 【2026-11-29 打断一切·确定性根因】确认句播完时若媒体(新闻/音乐)还在播，**不能清 ttsDucked**：
+    // 清了媒体就恢复满音量→新闻声淹没唤醒词→KWS 命不中→"你好小熊打断不了播放"。
+    // 保持媒体压低(走 duckLevel 配置)，让 KWS 持续听到喊词；媒体停(media.stop/stopMusic)时
+    // watch playing=false 会自然恢复。用户原则：说话压低播报+播放、播报压低播放、打断一切。
+    if (!musicState.playing.value) duckMusic(false)
+    // 【2026-11-28】恢复被系统音频焦点抢走而失声的媒体：TTS AudioQueue 激活 PlayAndRecord
+    // 会话时，DCloud InnerAudioContext 会被系统压制失声（真机铁证：MEDIA-STATE playing=true
+    // paused=false err=false，但音轨完全没出声），onPause 回调在原生被压制时未必触发，
+    // 故 paused 标志不可靠。改为只要「媒体显示 playing 且非用户主动暂停」就重新 play 一次
+    // 激活音频焦点（iOS 对正在播的实例再 play 是 no-op/续播，不会重头）。用户主动暂停时
+    // isPausedByUser()=true 不碰（尊重用户意图）。
+    if (musicState.playing.value && !isPausedByUser()) {
+      console.info('[da] SETTLED 重新激活媒体音频焦点（确认句播完）')
+      resumeMusic()
+    }
     isSpeaking.value = false
     // 真正播完这一刻记为「最近一次说话」，覆盖其后的回声窗口：
     // 助手话里若带「小熊小熊」，被麦收回后 2s 内的唤醒词识别当回声忽略。
     lastSpokeAt = Date.now()
     setPhaseDone('onPlaybackSettled')
     markAnswerDone()
+    // 【2026-11-28】播报中途媒体失败：挂起的错误 mp3 等播报真正收尾后才播，不盖确认句、
+    // 不再"提前响"。一次性消费，避免重复收尾播两遍。
+    if (pendingMediaErrorCue) {
+      pendingMediaErrorCue = false
+      console.info('[da] MEDIA-ERROR 播报结束，播失败提示 mp3')
+      playPromptCue('mediaError')
+    }
     // 【播媒体时播完确认句→立即回待唤醒】插话开关关（默认）的前提下：媒体（新闻/音乐/电台）
     // 正在播放、且刚播完的是确认句（无排队、也无后续回答在跑），直接静默退回待唤醒——
     //  ① 待唤醒态上行天然静音，外放的新闻/音乐声不会被麦克风收回识别成用户话（真机铁证：
@@ -755,6 +792,25 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
     if (title && url) addFavorite({ title, url })
   })
 
+  // 【2026-11-28】媒体统一失败处理：新闻/音乐/百科/诗词任一播放或下载失败（musicError 置 true），
+  // ① 播本地 mp3"播放出了问题，请稍后再试"（纯声音、不堆界面文字）② 关掉播放器（失败就收起）。
+  // 统一在一处覆盖四类内容，声音提示不依赖 TTS/网络。
+  watch(musicState.musicError, (failed) => {
+    if (!failed) return
+    // 播放失败就关掉播放器，不留失败状态的 UI（stopMusic 会复位 musicError，本 watch 不再进）
+    stopMusic()
+    if (isSpeaking.value) {
+      // 播报中途才知道失败：挂起 mp3，等确认句播完（onPlaybackSettled）再播，
+      // 否则 mp3 会盖住播报、表现为"播放出了问题提前响"。
+      pendingMediaErrorCue = true
+      console.info('[da] MEDIA-ERROR 播报中失败，挂起 mp3 待播报结束')
+    } else {
+      // 播报之前/播报已结束才知道失败：TTS 通道空闲，直接播失败提示 mp3。
+      console.info('[da] MEDIA-ERROR 无播报，立即播 mp3')
+      playPromptCue('mediaError')
+    }
+  })
+
   // 媒体播放(音乐/新闻/电台)期间静音上行，由插话开关 bargeIn 决定（与 isAsrMuted 同源口径）：
   //  - 关（默认）：外放声音不经网关 TTS、AEC 无参考信号消不掉回声，新闻/音乐声会被麦克风收回
   //    识别成用户话、助手乱答（真机铁证：播新闻时"韦东奕在学术论坛中演讲"被识别并触发乱答）。
@@ -767,10 +823,22 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
     [musicState.playing, () => appConfig.general.bargeIn],
     ([playing]) => {
       setMediaPlaying(playing && appConfig.general.bargeIn !== true)
+      // 音量避让优先级 说话>播报>播放（用户定稿）：媒体压低只由两处驱动——
+      // ① 播报期 tts.start→duckMusic(true)（播报压低播放，onPlaybackSettled 恢复）；
+      // ② 检测到开口 onVoiceActivity→duckForVoice(true)（说话压低播放）。
+      // 仅播放时媒体保持正常音量，故这里不再按 playing 持续压低。
       // 门控也要跟着重算：iOS 走原生 PcmUploader 直连，不走 JS onPcm 每帧门控，
       // _standbyMuted 必须在这里同步。否则关着插话播媒体时原生仍上传真实帧，
       // 外放声被 ASR 识别成用户话（表现就是「没开插话还能插话」）。
       syncAsrGate()
+      // 【常驻诊断】媒体播放态变化：定位"播放器出来但没播放/像暂停"
+      try {
+        transport.sendDiag?.({
+          state: state.value, speaking: isSpeaking.value, cue: false,
+          muted: isAsrMuted(), frames: 0, rms: 0, connected: transport.isConnected(),
+          trace: `MEDIA-STATE playing=${playing} paused=${musicState.paused.value} err=${musicState.musicError.value} preparing=${musicState.preparing.value} detail=${musicState.musicErrorDetail.value} title=${musicState.title.value}`,
+        })
+      } catch { /* 诊断失败不影响播放 */ }
     },
     { immediate: true },
   )
@@ -1099,6 +1167,10 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
         break
       }
       case 'media.play': {
+        // 【2026-11-28】有确认句 TTS 在播时（event.duck），起播前先压低媒体音量给播报让路。
+        // 必须在 playMusic 之前设，确保媒体从第一帧就是压低音量（iOS 播放中改 volume 不生效），
+        // 避免满音量启动与 TTS 抢音频焦点；播报结束 onPlaybackSettled 会 duckMusic(false) 恢复。
+        if (event.duck) duckMusic(true)
         // proxy 标记由网关按频道判定（B 站等防盗链直链需走网关 /music/stream 代理补 Referer）；
         // 客户端不再写死任何频道名，只按此标记决定是否拼代理地址。
         const playUrl = event.proxy
@@ -1113,6 +1185,19 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
         if (sig === lastMediaPlaySig && now - lastMediaPlayAt < MEDIA_PLAY_DEDUP_MS) break
         lastMediaPlaySig = sig
         lastMediaPlayAt = now
+        // 【常驻诊断】媒体起播路径：audioPath(短链下载) vs 直链，duck 状态，定位"播放器出来没播放"
+        try {
+          transport.sendDiag?.({
+            state: state.value, speaking: isSpeaking.value, cue: false,
+            muted: isAsrMuted(), frames: 0, rms: 0, connected: transport.isConnected(),
+            trace: `MEDIA-PLAY title=${event.title} audioPath=${event.audioPath ?? ''} duck=${!!event.duck} url=${event.url.slice(0, 60)}`,
+          })
+        } catch { /* 诊断失败不影响播放 */ }
+        // 【2026-11-28】助手框统一显示"正准备为你播放:xxx,请稍等"：覆盖网关确认句的
+        // "正在为你播报:xxx"（那是 TTS 播的完成态、媒体其实还在下载/转封装，容易误导）。
+        // 四类内容(新闻/音乐/百科/诗词)的 media.play 都经此处，统一处理。
+        reply.value = t('media.preparing', { title: event.title })
+        replyDone.value = true // 这是状态提示不是 LLM 回答，标记完成避免卡片显示"生成中"
         // 每次新播放先清掉上一条内容的字幕数据，避免张冠李戴：从有字幕的百科/诗词切到无字幕的
         // 新闻/音乐时，旧字幕会留在屏幕上。网关统一在 media.play 之后紧跟本条 media.subtitle，
         // 所以这里清完会被本条字幕覆盖；无字幕内容则清完保持空（显示「暂无字幕」）。
@@ -1237,17 +1322,28 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
         // 与 autoCheck「定时检查」开关无关，必须无条件播——否则用户完全不知道识别失败了。
         const cuePromptAllowed = appConfig.general.autoCheck === true
         if (event.cue === 'asr-error') {
-          // 定稿空/识别失败：清掉挂着的草稿 + 重新调度 T1 留在 listening，并播本地提示音告知失败。
+          // 定稿空/识别失败：清掉挂着的草稿 + 播本地提示音告知失败。
           cancelFinalClear()
           cancelQueuedClear()
           liveText.value = ''
           speechPending.value = false
           t1DraftHoldCount = 0
-          if (state.value === 'listening' && !assistantBusy) dispatch({ type: 'ASSISTANT_IDLE' })
+          // 【G 兜底】noSpeech=静音/噪声误触发（没有任何 partial=用户根本没说话）：
+          // 立即 ERROR → standby 回待唤醒，避免「误触发→正在听→噪声→提示→再误触发」循环卡死。
+          // 有 partial（用户真说了话但 ASR 空）则 ASSISTANT_IDLE 重新调度 T1 留在 listening 等下一句。
+          if (event.noSpeech) {
+            console.info('[da] ASR_ERROR noSpeech -> ERROR standby')
+            dispatch({ type: 'ERROR' })
+          } else if (state.value === 'listening' && !assistantBusy) {
+            dispatch({ type: 'ASSISTANT_IDLE' })
+          }
           void playPromptCue('asrError')
         } else if (event.cue === 'llm-error') {
-          // LLM 运行中失败：播本地 mp3（不靠 TTS，TTS 可能也坏了）
-          if (cuePromptAllowed) void playPromptCue('llmError')
+          // LLM 运行中失败：播本地 mp3（不靠 TTS，TTS 可能也坏了）。
+          // 与 asr-error 同理：这是运行中失败的即时反馈，与 autoCheck「定时检查」开关无关，
+          // 必须无条件播——否则用户看到「还在想」后 llm.done 收尾、什么提示都没有，
+          // 体感就是「想了半天没下文」（真机铁证：问数工具全失败后无提示）。
+          void playPromptCue('llmError')
         } else if (event.cue === 'tts-error') {
           // TTS 播报失败：播本地 mp3；并显式复位播报态，避免 tts.start 没配对 tts.end
           // 导致 isSpeaking 卡 true、把队列下一句的 tts.start 当重复吞掉（队列卡死）。
@@ -1562,6 +1658,8 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
       })
       if (ok) capturing = true
       else errorMessage.value = t('error.micUnavailable', { reason: '原生录音启动失败' })
+      // 开口避让回调已移到 createWakeService 的 onVoiceActivity（与 onWake 同一原生实例），
+      // 不再在 appCapture 的另一个 requireNativePlugin 实例上注册（那个实例收不到回调）。
       return
     }
 
@@ -1599,6 +1697,14 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
    * 未就绪（超时）时显示 i18n 提示并出声，不静默、不继续连默认回退地址。
    * 非内嵌（H5 / 外部网关）下 waitForEmbeddedGateway 立即返回 true，行为不变。
    */
+  /** 【2026-11-28】把落盘的唤醒检测灵敏度/保持窗下发到原生（配置驱动，不硬编码阈值）。 */
+  function applyDuckParamsFromConfig(): void {
+    const sens = appConfig.general.duckSensitivity ?? DEFAULT_DUCK_SENSITIVITY
+    const threshold = DUCK_SENSITIVITY_RMS[sens] ?? DUCK_SENSITIVITY_RMS[DEFAULT_DUCK_SENSITIVITY]
+    const releaseMs = appConfig.general.duckReleaseMs ?? DEFAULT_DUCK_RELEASE_MS
+    setDuckParams(threshold, releaseMs)
+  }
+
   let enabling = false
   async function enable(): Promise<void> {
     if (enabling) return // 防重入：connect 触发的连接恢复回调会试图自动重开
@@ -1610,7 +1716,8 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
         DUCK_LEVEL_PERCENT[appConfig.general.duckLevel ?? 'medium'],
         appConfig.general.bargeIn === true,
       )
-      setAecUserEnabled(appConfig.general.aecEnabled === true)
+      applyDuckParamsFromConfig()
+      setAecUserEnabled(true) // AEC 必须常开（无 AEC 会把播报声当人声），不再受设置控制
       gatewayPreparing.value = true
       gatewayFailed.value = false
       errorMessage.value = ''
@@ -1962,10 +2069,26 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
   const kwsService: WakeService = createWakeService({
     wakeWords: DEFAULT_WAKE_WORDS,
     lang: getLanguage(),
+    // 【2026-11-28 开口避让】与 onWake 同一原生实例注册的开口活动回调：
+    // 说话(含喊你好小熊)→ 压低媒体给 KWS 让路。TTS 自身的压低由原生 AudioQueue 直接做。
+    // 幅度走「避让音量大小」配置(duckForVoice→applyVolume→duckFactor 读 duckLevel)。
+    onVoiceActivity: (activeRaw) => {
+      const active = activeRaw === true || activeRaw === 1
+      duckForVoice(active)
+      try {
+        transport.sendDiag?.({
+          state: state.value, speaking: isSpeaking.value, cue: false,
+          muted: isAsrMuted(), frames: 0, rms: 0, connected: transport.isConnected(),
+          trace: `VOICE-DUCK ${active ? 'on' : 'off'} media=${musicState.playing.value}`,
+        })
+      } catch { /* 诊断失败不影响 */ }
+    },
     onWake: (word) => {
       // 【KWS 命中必须停播报+停播放】前端立即停声（用户要的效果，不依赖网关往返）：
       // ① 停媒体播放器（音乐/新闻 InnerAudioContext）
       // ② 停 TTS 播报
+      // 诊断：捕获停之前媒体是否在播，确认"喊词打断不了播放"是没命中还是命中没停媒体。
+      const mediaPlayingAtHit = musicState.playing.value
       stopMusic()
       stopTts()
       isSpeaking.value = false
@@ -1982,7 +2105,7 @@ export function useAssistant(config: AssistantConfig = DEFAULT_ASSISTANT_CONFIG)
           state: state.value, speaking: isSpeaking.value, cue: false,
           muted: mode === 'wake', frames: 0, rms: 0,
           connected: transport.isConnected(),
-          trace: `KWS-ONWAKE-FORCESTOP word=${word || ''} ws=${transport.isConnected()}`,
+          trace: `KWS-ONWAKE-FORCESTOP word=${word || ''} ws=${transport.isConnected()} mediaWasPlaying=${mediaPlayingAtHit}`,
         })
       } catch { /* 忽略 */ }
       handleWakeHit(word, true, true) // fromKws：端侧命中不受 health 拦

@@ -408,6 +408,13 @@ const hint = computed(() => {
   if (state.value === 'closing') return t('hint.closing')
   switch (phase.value) {
     case 'listening':
+      // 【2026-11-28】待唤醒态的 phase 被 doneToListeningTimer 回落到 listening（媒体播放/确认句
+      // 播完后），state 仍是 standby——此时必须显示"待唤醒"而非"正在听"（用户明确：播报完开始
+      // 播放后状态应是待唤醒）。**前提是插话开关关闭**：插话开时保留边播边听，显示"正在听"。
+      if (
+        appConfig.general.bargeIn !== true &&
+        (state.value === 'standby' || state.value === 'idle')
+      ) return t('hint.standby')
       return t('hint.listening')
     case 'thinking':
       return t('hint.thinking')
@@ -416,6 +423,14 @@ const hint = computed(() => {
     case 'speaking':
       return halfDuplex.value ? t('hint.speakingHalf') : t('hint.speakingFull')
     case 'done':
+      // 【2026-11-28】phase 可能因兜底定时器/媒体起播残留为 done，但助手其实还在出声
+      // （下句 TTS 尚未切 speaking）或会话已回待唤醒。此时不能再显示"本轮完成"，
+      // 按真实出声/会话态给文案，避免"还在播报却说本轮完成"。
+      if (isSpeaking.value) return halfDuplex.value ? t('hint.speakingHalf') : t('hint.speakingFull')
+      if (
+        appConfig.general.bargeIn !== true &&
+        (state.value === 'standby' || state.value === 'idle')
+      ) return t('hint.standby')
       return t('hint.done')
     default:
       if (state.value === 'idle') return t('hint.idle')
@@ -504,7 +519,10 @@ function onOrbTap(): void {
            - state !== 'idle'：只有 ENABLE 成功后才脱离 idle（冷启动首帧还停在 idle）。
            - !gatewayPreparing / !gatewayFailed：启动中、启动失败都不显示。
            - !justReady：刚就绪那 2.5s 正显示"网关已就绪"提示，此时也不挂胶囊，等提示结束再显示。 -->
-      <text v-if="state !== 'idle' && !gatewayPreparing && !gatewayFailed && !justReady" class="phase" :class="phase">{{ phaseLabel }}</text>
+      <!-- 插话关 + 待唤醒态不显示 phase 胶囊：phase 被回落成 listening 时会显示"正在听"，与上面的
+           "待唤醒" hint 矛盾；待唤醒只需 hint 一处文案即可（用户明确：播完开始播放后应是待唤醒，
+           前提是插话开关关闭）。插话开时保持 phase 胶囊（边播边听状态）。 -->
+      <text v-if="state !== 'idle' && !(state === 'standby' && appConfig.general.bargeIn !== true) && !gatewayPreparing && !gatewayFailed && !justReady" class="phase" :class="phase">{{ phaseLabel }}</text>
       <text v-if="liveText" class="live-text">{{ liveText }}</text>
       <!-- VAD 已开口、ASR 首字未出：显示占位，用户开口瞬间就有反馈，不盯空屏等 0.8s+识别 -->
       <text v-else-if="speechPending" class="live-text live-pending">{{ t('hint.recognizing') }}</text>

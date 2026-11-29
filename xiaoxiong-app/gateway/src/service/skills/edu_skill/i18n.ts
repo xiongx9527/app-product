@@ -5,14 +5,14 @@ export const poemI18n = {
   'zh-CN': {
     prompt: () => '想背哪首？说个诗词名，比如「背诵滕王阁序」。',
     notFound: (title: string) => `暂时没找到《${title}》的诗词内容。`,
-    playing: (author: string | undefined, title: string) =>
-      `找到${author ? author + '的' : ''}《${title}》，正在为你朗读。`,
+    playing: (_author: string | undefined, title: string) =>
+      `正在准备为你播放：${title}，请稍等。`,
   },
   en: {
     prompt: () => 'Which poem would you like?',
     notFound: (title: string) => `Sorry, I couldn't find "${title}".`,
-    playing: (author: string | undefined, title: string) =>
-      `Found "${title}"${author ? ` by ${author}` : ''}.`,
+    playing: (_author: string | undefined, title: string) =>
+      `Preparing to play: ${title}. Please hold on.`,
   },
 }
 

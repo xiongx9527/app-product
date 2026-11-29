@@ -58,6 +58,27 @@ export function pcmRms(frame: Uint8Array): number {
 }
 
 /**
+ * 【2026-11-27·语音判定诊断】16bit PCM 的过零率（Zero Crossing Rate）。
+ * 真人浊音有基频、波形平滑，ZCR≈0.09~0.10；咳嗽/静电/白噪声是宽带信号，ZCR≈0.5。
+ * 19529 后端用 0.22 挡非语音（真人 0.09、噪声/咳嗽 0.18~0.5），这里先在网关 VAD-START
+ * 常驻记录 preroll 有声帧的 ZCR，拿真机数据判定 0.009 底噪尖峰是噪声还是轻声，再决定是否加门控。
+ * 只看有声帧（低能量帧的 ZCR 被静音底噪主导、无意义），与 19529 looks_like_non_speech 一致。
+ */
+export function pcmZcr(frame: Uint8Array): number {
+  const samples = Math.floor(frame.byteLength / 2)
+  if (samples < 2) return 0
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
+  let crossings = 0
+  let prev = view.getInt16(0, true)
+  for (let i = 1; i < samples; i += 1) {
+    const cur = view.getInt16(i * 2, true)
+    if ((cur >= 0) !== (prev >= 0)) crossings += 1
+    prev = cur
+  }
+  return crossings / (samples - 1)
+}
+
+/**
  * 极短的纯拉丁字母虚词/填充词（可 1–3 个词）：SenseVoice 对静音段、音乐/提示音回声
  * 会稳定冒出这类碎片（The / Yeah / oh yeah / the one 等），任何会话语言下都不是有效指令。
  * 只在「整段都是拉丁虚词」时命中：含中文、含数字、或带实义词的短句都放行，

@@ -98,6 +98,29 @@ describe('EnergyVad 自适应噪声底', () => {
     expect(second.started).toBe(true)
   })
 
+  it('resetForSessionStart 保留已缓存的起音帧，reset 清空（首字不丢）', () => {
+    // 唤醒后立刻说"统计"：清辅音起音能量低、VAD 未确认，但帧已在 preroll。
+    // session.start 若用普通 reset 会清空这些帧，导致首字丢。
+    const vad = new EnergyVad()
+    vad.push(frame(0.003), { now: 0 }) // 低能量起音（未确认开口，进 preroll）
+    vad.push(frame(0.003), { now: 100 })
+    // resetForSessionStart：状态清掉，但 preroll 保留 → 后续开口时补喂含起音
+    vad.resetForSessionStart()
+    vad.push(frame(0.2), { now: 200 })
+    const started = vad.push(frame(0.2), { now: 300 })
+    expect(started.started).toBe(true)
+    // preroll 应含之前的两帧低能量 + 本次开口帧（>2 帧）
+    expect(started.frames.length).toBeGreaterThan(2)
+
+    // 对比：普通 reset 清空 preroll
+    const vad2 = new EnergyVad()
+    vad2.push(frame(0.003), { now: 0 })
+    vad2.reset()
+    vad2.push(frame(0.2), { now: 100 })
+    const started2 = vad2.push(frame(0.2), { now: 200 })
+    expect(started2.frames.length).toBeLessThanOrEqual(2)
+  })
+
   it('句中短停顿（默认 hangoverMs=800）不结束当前句，避免被切断', () => {
     // 用户中途思考停顿：停顿 500ms 不应被当成"说完了"，整句仍是同一段。
     const vad = new EnergyVad() // 默认 hangoverMs = 800

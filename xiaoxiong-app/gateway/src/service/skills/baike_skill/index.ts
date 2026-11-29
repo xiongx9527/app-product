@@ -88,6 +88,8 @@ function makeBaikeSkill(ctx: SkillContext, deps: BaikeDeps): Skill {
           source: 'tts',
           ...(audioPath ? { audioPath } : {}),
           ...(entry.image ? { cover: entry.image } : {}),
+          // 确认句 TTS 与媒体同启抢焦点：媒体起播即压低给播报让路，播报结束恢复。
+          duck: true,
         })
         ctx.send({ type: 'media.subtitle', title, lines })
         ctx.rememberTtsMedia?.({

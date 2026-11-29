@@ -1,4 +1,4 @@
-import { duckMusic } from './musicPlayer'
+import { duckCue } from './musicPlayer'
 import { appPlayCue, isAppCueSupported } from './appCue'
 
 export type PromptCue =
@@ -23,6 +23,10 @@ export type PromptCue =
   /** 运行中 LLM 生成失败 / TTS 播报失败：用本地 mp3 兜底（TTS 本身坏了时不能再靠 TTS 念兜底） */
   | 'llmError'
   | 'ttsError'
+  /** 【2026-11-28】媒体(新闻/音乐/百科/诗词)播放/下载失败：统一本地 mp3 提示。 */
+  | 'mediaError'
+  /** 【2026-11-28】媒体加载慢(短链转封装/下载超时)：mp3 安抚提示，纯声音不堆文字。 */
+  | 'mediaLoading'
 
 const CUE_FILE: Record<PromptCue, string> = {
   greeting: 'greeting',
@@ -41,6 +45,8 @@ const CUE_FILE: Record<PromptCue, string> = {
   gatewayReady: 'gateway-ready',
   llmError: 'llm-error',
   ttsError: 'tts-error',
+  mediaError: 'media-error',
+  mediaLoading: 'media-loading',
 }
 
 /** 提示音全部走客户端打包内的本地文件（/static/audio/，唯一一份，mp3 不在网关侧再放副本）：
@@ -95,6 +101,9 @@ const CUE_MUTE_MS: Record<PromptCue, number> = {
   gatewayReady: 2000,
   llmError: 3700,
   ttsError: 3650,
+  // media-error "播放出了问题，请稍后再试。" 实测约 3s，留尾音余量
+  mediaError: 3300,
+  mediaLoading: 2400, // "还在加载，请稍候。" 约 2.2s
 }
 
 let cueMuteUntil = 0
@@ -296,18 +305,20 @@ let undoCueDuck: (() => void) | null = null
 
 /**
  * 提示音期间压低音乐（对标 H5 ducking），播完/超时恢复。用 once 保护：原生 onCueEnd
- * 与兜底定时器可能都触发，只恢复一次。与 TTS 的 duck 阶段互斥（提示音在唤醒/待唤醒，
- * TTS 在回答），故各自独立管理，不做全局引用计数。
+ * 与兜底定时器可能都触发，只恢复一次。
+ * 【2026-11-28】用 duckCue（提示音专用来源），不再用 duckMusic（TTS 来源）：
+ * 两者在 musicPlayer 里按来源隔离、互不踩踏。旧版共用 ducked，提示音 restore 会把
+ * TTS 播报本该保持的媒体 duck 提前解除，导致播报期间媒体声音回满盖住说话。
  */
 function duckForCue(cue: PromptCue): () => void {
   undoCueDuck?.()
-  duckMusic(true)
+  duckCue(true)
   let done = false
   const restore = (): void => {
     if (done) return
     done = true
     if (undoCueDuck === restore) undoCueDuck = null
-    duckMusic(false)
+    duckCue(false)
   }
   undoCueDuck = restore
   // 兜底：原生 onCueEnd 丢失时按时长恢复，避免音乐被一直压着

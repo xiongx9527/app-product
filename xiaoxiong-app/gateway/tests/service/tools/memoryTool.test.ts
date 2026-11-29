@@ -36,4 +36,14 @@ describe('remember 工具：分类走确定性词表，不信 LLM 给的 key', (
     expect(store.saved).toHaveLength(0)
     expect(r).toContain('不记')
   })
+
+  it('分不了类的问数请求不落库，交还 LLM 当普通对话（不说「已记住」）', async () => {
+    const store = makeStore()
+    const tool = createRememberTool('zh-CN', store)
+    const r = await tool.call({ key: '年级和班级数量', value: '记下年级和班级的数量' })
+    expect(store.saved).toHaveLength(0)
+    expect(r).not.toContain('我记住了')
+    // 返回值是给 LLM 的指令：叫它当普通对话正常回答，而不是跟着说「我不记了」
+    expect(r).toContain('普通对话')
+  })
 })

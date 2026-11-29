@@ -143,6 +143,17 @@ const CATEGORY_RULES: Array<{ key: string; words: string[] }> = [
 export const FALLBACK_CATEGORY = '偏好'
 
 /**
+ * 能否归入一个明确的长期记忆类别。落到兜底「偏好」即视为「分不了类」。
+ *
+ * 背景（2026-11-27 真机）：ASR 把「统计下年级和班级的数量」错听成「记下年级的班级数量」，
+ * 自动抽取把它当成一条长期事实写进记忆，助手还回了「已记下」。这类问数/查询请求
+ * 不命中任何偏好词表——按用户规则：分不了类的内容不进长期记忆、也不口播「已记下」。
+ */
+export function canClassify(value: string): boolean {
+  return classifyPreference(value) !== FALLBACK_CATEGORY
+}
+
+/**
  * 把一条偏好短句归到确定性的话题标签。
  * 如「喜欢打乒乓球」→「运动」、「爱吃苹果」→「饮食」、「爱听周杰伦的歌」→「音乐」。
  * 匹配不到返回「偏好」（通用兜底，绝不用 LLM 抽出的残词）。

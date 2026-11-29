@@ -582,6 +582,9 @@ export class WebSocketTransport implements AssistantTransport {
         // 连接失败重试次数（设置页 MCP 分组可配）：网关连 MCP server 失败时按此重连，
         // 自愈公网偶发 fetch failed，免去手动重启 App。缺省 2。
         retryCount: appConfig.mcp.retryCount,
+        // session 定时探活间隔（设置页 MCP 分组可配）：网关按此周期检查 MCP session 是否失效，
+        // 失效（服务端重启后 Session not found）自动重连，免去手动重启 App。缺省 30s。
+        sessionCheckMs: appConfig.mcp.sessionCheckMs,
         servers: (() => {
           if (appConfig.mcp.enabled !== true) return []
           const url = resolveMcpUrl()

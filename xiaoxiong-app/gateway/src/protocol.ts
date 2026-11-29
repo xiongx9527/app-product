@@ -180,7 +180,7 @@ export type ClientMessage =
        * 单个服务器连接失败不影响会话（跳过并继续）。缺省空（不连接任何 MCP 服务器）。
        */
       /** MCP server 连接失败重试次数（设置页可配，0=不重试，缺省 2）：网关按此重连，自愈公网抖动。 */
-      mcp?: { servers?: McpServerConfig[]; retryCount?: number }
+      mcp?: { servers?: McpServerConfig[]; retryCount?: number; sessionCheckMs?: number }
       /** Skill 动态加载配置：网关按此从 19529 拉 skill 清单/正文注入 systemPrompt；缺省 enabled=true。 */
       skill?: { enabled?: boolean; retryCount?: number }
       /**
@@ -273,7 +273,9 @@ export type ServerEvent =
       /** 音频短链相对路径：有值时客户端下载 <httpBase>/<audioPath> 后本地播放（如 music/s/<key>.aac）。
        *  下载后本地播是已验证可靠的链路：dash 直链 URL 过长会被截断。
        *  路径由网关持有（源特有知识），客户端只管拼 httpBase，不区分音乐/新闻。 */
-      audioPath?: string }
+      audioPath?: string
+      /** 【2026-11-28】有确认句 TTS 在播：客户端起播时先压低媒体音量给播报让路，播完恢复。 */
+      duck?: boolean }
   /** 让客户端停止当前播放 */
   | { type: 'media.stop' }
   /** 让客户端暂停当前播放（再响一声「暂停」用 media.resume 恢复） */
@@ -313,7 +315,7 @@ export type ServerEvent =
    *  ASR/TTS/LLM 未就绪时，网关在本帧前无法用语音播报，改用预录提示音告知用户；
    *  asr-error 是运行中识别失败/超时的瞬时提示（health 不覆盖），由网关节流下发。
    *  只需传提示音名，客户端按名播放打包内文件，不下发具体文案（提示音已含人声）。 */
-  | { type: 'client.cue'; cue: 'asr-down' | 'tts-down' | 'llm-down' | 'network-down' | 'asr-error' | 'llm-error' | 'tts-error' }
+  | { type: 'client.cue'; cue: 'asr-down' | 'tts-down' | 'llm-down' | 'network-down' | 'asr-error' | 'llm-error' | 'tts-error'; noSpeech?: boolean }
   | { type: 'error'; code: ServerErrorCode; message: string }
 
 /** 契约定义的错误码 */

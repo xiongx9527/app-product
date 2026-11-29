@@ -37,6 +37,13 @@ describe('injectCredential：按 type 取到的凭据注入工具参数', () => 
     expect(r.injected).toBe(false)
   })
 
+  it('force=true 覆盖 LLM 编造的凭据（access_token 工具必填字段）', () => {
+    const r = injectCredential(JSON.stringify({ username: 'admin', password: 'wrong-guess' }), pwdCred, undefined, true)
+    expect(JSON.parse(r.input)).toEqual({ username: 'admin', password: 'SQLBot@123456' })
+    expect(r.injected).toBe(true)
+    expect(r.fields).toContain('password')
+  })
+
   it('API Key 型：填 apiKey', () => {
     const r = injectCredential(undefined, keyCred)
     expect(JSON.parse(r.input).apiKey).toBe('sk-abc123')

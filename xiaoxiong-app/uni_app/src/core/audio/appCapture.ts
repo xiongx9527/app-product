@@ -41,8 +41,12 @@ interface NativePcmModule {
   setMediaPlaying?(on: boolean): void
   /** duck 配置：中断前 duck 开关 + 强度百分比 + 插话开关。旧基座无此方法则降级。 */
   setDuckConfig?(interruptDuck: boolean, percent: number, bargeIn: boolean): void
+  /** 【2026-11-28】唤醒检测门槛(rms) + 人声保持窗(ms)，配置化下发。旧基座无此方法则降级。 */
+  setDuckParams?(threshold: number, releaseMs: number): void
   /** 硬件 AEC 开关（对照实验）：开=采集全程开系统 AEC（含播报期）。旧基座降级。 */
   setAecUserEnabled?(enabled: boolean): void
+  /** 【2026-11-28】开口活动：检测到用户开口(on)/静默(off)回调，用于压低媒体给 KWS 让路。旧基座无则降级。 */
+  onVoiceActivity?(callback: (active: boolean) => void): void
   onPcmFrame?(callback: (frame: ArrayBuffer) => void): void
   onPcmError?(callback: (payload: { message?: string } | string) => void): void
 }
@@ -282,12 +286,39 @@ export function setDuckConfig(interruptDuck: boolean, percent: number, bargeIn: 
   }
 }
 
+/** 【2026-11-28】下发唤醒检测门槛与人声保持窗到原生（配置来自用户设置，不硬编码）。 */
+export function setDuckParams(threshold: number, releaseMs: number): void {
+  const instance = boundInstance ?? mod ?? loadPcmModule()
+  if (!instance || typeof instance.setDuckParams !== 'function') return
+  try {
+    instance.setDuckParams(threshold, releaseMs)
+  } catch {
+    // 旧基座无此方法：降级为原生默认阈值
+  }
+}
+
 /** 硬件 AEC 开关（对照实验）：下发到原生控制采集源 AEC 全程开/关。 */
 export function setAecUserEnabled(enabled: boolean): void {
   const instance = boundInstance ?? mod ?? loadPcmModule()
   if (!instance || typeof instance.setAecUserEnabled !== 'function') return
   try {
     instance.setAecUserEnabled(enabled)
+  } catch {
+    // 旧基座无此方法：降级
+  }
+}
+
+/**
+ * 注册"开口活动"回调：原生在播报/媒体播放期检测到用户开口(on)/静默(off)时触发，
+ * 前端据此压低/恢复媒体给 KWS 让路。旧基座无此方法则静默降级。
+ */
+export function onVoiceActivity(callback: (active: boolean) => void): void {
+  const instance = boundInstance ?? mod ?? loadPcmModule()
+  if (!instance || typeof instance.onVoiceActivity !== 'function') return
+  try {
+    instance.onVoiceActivity((active) => {
+      callback(active === true)
+    })
   } catch {
     // 旧基座无此方法：降级
   }

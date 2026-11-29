@@ -6,7 +6,12 @@
  * 不依赖中转层连接时注入的静态 token，也无需在中转层配账号。
  */
 const cache = new Map<string, string>()
-/** 上次验证成功的 token 格式是否带 Bearer 前缀（默认裸，实测 App 场景裸 token 参数可用）。 */
+/**
+ * 上次验证成功的 token 格式是否带 Bearer 前缀。
+ * 【2026-11-27】默认改为 Bearer：askdata Java 的 Sa-Token 配 `token-prefix: Bearer`，
+ * 裸 token 会报「未按照指定前缀提交 token，prefix=Bearer」。用 Bearer 起步匹配后端，
+ * 若验证失败仍由 agentService 的 Bearer/裸轮换兜底（setMcpToken 只存裸 token）。
+ */
 const bearerStyle = new Map<string, boolean>()
 /** 连续鉴权失败计数（兜底，避免反复重拿/轮换）：超过上限就跳过重试。 */
 const failStreak = new Map<string, number>()
@@ -32,7 +37,8 @@ export function isTokenFormatError(text: string): boolean {
 export function getMcpTokenStyled(type: string): string {
   const t = cache.get(type) ?? ''
   if (!t) return ''
-  return bearerStyle.get(type) ? `Bearer ${t}` : t
+  // 默认 Bearer（Java token-prefix: Bearer）；只有明确验证过裸格式才不带。
+  return bearerStyle.get(type) !== false ? `Bearer ${t}` : t
 }
 
 /** 记录验证成功的格式：写回缓存（存裸 token）+ Bearer 标记 + 清零失败计数。 */

@@ -7,17 +7,19 @@ import { bargeDiag } from '../diagLog'
 /** 两次中间识别的最小间隔：太密会打满本地服务，太疏界面又会卡顿。 */
 const PARTIAL_INTERVAL_MS = TIMEOUT_DEFAULTS.asrPartialIntervalMs
 /**
- * 首次 partial 的最少音频：0.8 秒（16k/16bit=25600 字节）。
- * 实测（TTS 真语音喂内置 SenseVoice）：0.4s 音频识别出空串、0.8s 才出第一个字
- * （「今天天气。」）。原来 12800B(0.4s) 会让第一次识别白跑一轮、首字拖到 ~2.1s；
- * 提到 0.8s 让首次识别就出字，首字降到 ~1.7s。仍是从头识别整段，绝不滑动窗口丢字。
- *
- * 【2026-11-27 调到 0.6s】真机出字慢审计：上游中位 468ms，稳定态首字 648-774ms，
- * 0.8s 音频窗口占了首字延迟的相当一部分。降到 0.6s(19200B) 争取 ~200ms；
- * 0.4s 的历史坑（出空串白跑）由 C「空返回立即补识别」兜底——0.6s 出空时下一帧立刻补，
- * 不会像原来那样白等一轮。若真机反现首字丢/空串，回退到 25600(0.8s)。
+ * 首次 partial 的最少音频：0.6 秒（16k/16bit=19200 字节）。
+ * 历史：0.4s 音频识别出空串、0.8s 才出第一个字；2026-11-27 真机审计把 0.8s 降到 0.6s
+ * 争取首字 ~200ms，空串由下面的「自适应窗口」兜底（不再用固定短窗口反复空转）。
+ * 仍是从头识别整段，绝不滑动窗口丢字。若真机反现首字丢，回退到 25600(0.8s)。
  */
 const PARTIAL_MIN_BYTES = 19200
+/**
+ * 【2026-11-27·首字提速】首个 partial 空返回时，下一次重试的音频窗口上限。
+ * 真机铁证：0.6s 窗口连发三次（0.3s/1.1s/4.8s 串行）才出字，首字被拖到 5.3s——
+ * 空返回说明音频太短模型识别不出，下一帧用同样 0.6s 重试还是空。改成空返回后把门槛
+ * 提到 1.2s（2 档），音频更长一次就出字，避免连续空转串行。封顶 1.2s 防止短句被拖。
+ */
+const PARTIAL_RETRY_MAX_BYTES = 38400
 /**
  * 中间识别（partial）与定稿识别（finalize）用不同的超时预算，原因见 timeouts.ts：
  * partial 只负责实时字幕、失败就跳过，必须快速失败；finalize 失败等于整轮白说，必须给足。
@@ -79,6 +81,8 @@ export class HttpVoiceAsr implements AsrProvider {
    *  "出字慢 / 首字偶尔丢"：对比 partial 首字与 finalize 首字，落在哪一层一目了然。 */
   private utteranceStartAt = 0
   private firstPartialDiag = false
+  /** 【首字提速】首字未出时空返回后提高的下次重试门槛（字节）；0=用默认 0.6s。 */
+  private retryMinBytes = 0
 
   constructor(
     private readonly baseUrl: string,
@@ -125,9 +129,12 @@ export class HttpVoiceAsr implements AsrProvider {
       return null
     }
     const now = Date.now()
+    // 【首字提速】首字未出、上次空返回提过门槛时，用提高后的窗口（最多 1.2s）；
+    // 已出首字后回落默认窗口，正常节流刷新字幕。
+    const minBytes = this.firstPartialDiag ? PARTIAL_MIN_BYTES : Math.max(PARTIAL_MIN_BYTES, this.retryMinBytes)
     // 补识别（pending）跳过间隔节流；普通触发仍按间隔。
     if (!this.partialPending && now - this.lastPartialAt < this.partialIntervalMs) return null
-    if (this.bufferedBytes < PARTIAL_MIN_BYTES) {
+    if (this.bufferedBytes < minBytes) {
       this.partialPending = false
       return null
     }
@@ -143,11 +150,16 @@ export class HttpVoiceAsr implements AsrProvider {
     )
     try {
       const { text } = await run
-      // 【2026-11-27·C 快速出字】首个 partial 还没出、本次上游返回空（真机偶发 4s 空返回）：
-      // 标记 pending，让下一帧（256ms 后）跳过间隔节流立即补一次识别，而不是按 600ms 节流
-      // 慢慢等。把「空返回后的空窗」从 ~600ms 缩到 ~256ms。已出首字后的空返回不再补，
-      // 避免上游持续吐空时每帧都打请求。
-      if (!text && !this.firstPartialDiag) this.partialPending = true
+      // 【2026-11-27·首字提速】首个 partial 还没出、本次返回空：空说明当前窗口太短，
+      // 把下次重试门槛提高一档（0.6s→0.9s→1.2s 封顶），攒够更长音频再一次识别——
+      // 真机铁证：固定 0.6s 连发三次空返回串行，首字被拖到 5.3s；更长音频一次就出字。
+      // 已出首字后的空返回不提档（正常节流刷新字幕即可），避免无限加码。
+      if (!text && !this.firstPartialDiag && this.retryMinBytes < PARTIAL_RETRY_MAX_BYTES) {
+        this.retryMinBytes = Math.min(this.retryMinBytes + 9600, PARTIAL_RETRY_MAX_BYTES)
+        this.partialPending = true
+      } else if (!text && !this.firstPartialDiag) {
+        this.partialPending = true // 已到上限：仍补一次，但不再加码
+      }
       // 文本没变化就不重复下发，减少界面无意义的刷新
       if (!text || text === this.partialText) return null
       // 【诊断·常驻】首个非空 partial：记录距开说耗时与首字，定位"出字慢/首字丢"。
@@ -208,6 +220,7 @@ export class HttpVoiceAsr implements AsrProvider {
     this.partialText = ''
     this.utteranceStartAt = 0
     this.firstPartialDiag = false
+    this.retryMinBytes = 0
     this.speechDuration = -1
     this.partialBusy = false
     this.partialPending = false

@@ -71,6 +71,11 @@ class FakeAudioContext {
     for (const cb of this.handlers.get(name) ?? []) cb()
   }
 
+  /** 模拟带错误码的 onError（如 iOS -5 MediaError 加载时序误报） */
+  emitError(err: { errCode?: number; errMsg?: string }): void {
+    for (const cb of this.handlers.get('error') ?? []) (cb as (e: typeof err) => void)(err)
+  }
+
   private on(name: string, cb: () => void): void {
     const list = this.handlers.get(name) ?? []
     list.push(cb)
@@ -173,6 +178,46 @@ describe('musicPlayer 进度与时长', () => {
     expect(fake.volume).toBe(0.5)
   })
 
+  // 【2026-11-28 BUG1】提示音 duck restore 不应解除 TTS 播报本该保持的 duck
+  it('TTS duck 期间提示音 duck 恢复后，媒体仍保持压低', () => {
+    player.playMusic('https://x/song.mp3', '歌曲')
+    player.duckMusic(true)              // TTS 播报：压低
+    player.duckCue(true)                // 播报中提示音：也压低（同源不叠加）
+    player.duckCue(false)               // 提示音结束：只解除 cue 来源
+    expect(fake.volume).toBeCloseTo(0.5 * DUCK_FACTOR) // TTS 来源仍在 → 仍压低
+    player.duckMusic(false)             // TTS 结束：才真正恢复
+    expect(fake.volume).toBe(0.5)
+  })
+
+  it('提示音 duck 期间 TTS 恢复不解除提示音的 duck', () => {
+    player.playMusic('https://x/song.mp3', '歌曲')
+    player.duckCue(true)
+    player.duckMusic(false)             // 无 TTS duck，解除不应影响 cue
+    expect(fake.volume).toBeCloseTo(0.5 * DUCK_FACTOR)
+    player.duckCue(false)
+    expect(fake.volume).toBe(0.5)
+  })
+
+  // 【2026-11-28 BUG2】stopMusic 复位 duck，下一首不被残留状态压低
+  it('duck 状态下 stopMusic 后重播，音量不被残留 duck 压低', () => {
+    player.playMusic('https://x/a.mp3', 'A')
+    player.duckMusic(true)
+    expect(fake.volume).toBeCloseTo(0.5 * DUCK_FACTOR)
+    player.stopMusic()
+    player.playMusic('https://x/b.mp3', 'B')
+    expect(fake.volume).toBe(0.5) // 残留 duck 已复位
+  })
+
+  // 【2026-11-28 iOS volume 时机】resume 前重写音量
+  it('resume 前按当前 duck 状态重写音量', () => {
+    player.playMusic('https://x/song.mp3', '歌曲')
+    player.duckMusic(true)
+    player.pauseMusic()
+    player.duckMusic(false)
+    player.resumeMusic()
+    expect(fake.volume).toBe(0.5) // resume 时按最新（未 duck）状态重写
+  })
+
   it('setMusicVolume：写入 0–1 的音量', () => {
     player.playMusic('https://x/song.mp3', '歌曲')
     player.setMusicVolume(0.5)
@@ -222,6 +267,43 @@ describe('musicPlayer 进度与时长', () => {
     fake.emit('error')
     expect(player.musicState.musicError.value).toBe(true)
     expect(player.musicState.playing.value).toBe(false)
+  })
+
+  it('iOS -5 加载时序误报：已 onPlay 后忽略，不提前报失败', () => {
+    player.playMusic('https://x/song.mp3', '歌曲')
+    fake.emit('play') // 模拟 onPlay 已触发（资源其实能播）
+    fake.emitError({ errCode: -5, errMsg: 'MediaError' })
+    expect(player.musicState.musicError.value).toBe(false)
+    expect(player.musicState.playing.value).toBe(true)
+  })
+
+  it('iOS -5 先于 onPlay 到达（真机时序）：挂起后 onPlay 到达则吞掉误报', () => {
+    vi.useFakeTimers()
+    try {
+      player.playMusic('https://x/song.mp3', '歌曲')
+      fake.emitError({ errCode: '-5', errMsg: 'MediaError' }) // iOS errCode 可能是字符串
+      // 挂起窗口内不立即报失败
+      expect(player.musicState.musicError.value).toBe(false)
+      fake.emit('play') // 随后 onPlay 到达，证明能播
+      vi.advanceTimersByTime(1200)
+      expect(player.musicState.musicError.value).toBe(false)
+      expect(player.musicState.playing.value).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('iOS -5 挂起后一直无 onPlay：超时才判真失败', () => {
+    vi.useFakeTimers()
+    try {
+      player.playMusic('https://x/song.mp3', '歌曲')
+      fake.emitError({ errCode: -5, errMsg: 'MediaError' })
+      expect(player.musicState.musicError.value).toBe(false) // 先挂起
+      vi.advanceTimersByTime(1200)
+      expect(player.musicState.musicError.value).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('重新播放会清除上一次的错误标记', () => {
@@ -372,6 +454,7 @@ describe('musicPlayer 播放幂等（歌曲重复回归）', () => {
       origPlay()
     }
     player.playMusic('https://x/same.mp3', '同一首')
+    fake.emit('canplay') // iOS 资源加载完成后才真正 play()
     player.playMusic('https://x/same.mp3', '同一首') // 网关重武装/重连可能再次下发同一首
     player.playMusic('https://x/same.mp3', '同一首')
 
@@ -388,7 +471,9 @@ describe('musicPlayer 播放幂等（歌曲重复回归）', () => {
       origPlay()
     }
     player.playMusic('https://x/a.mp3', 'A')
+    fake.emit('canplay')
     player.playMusic('https://x/b.mp3', 'B')
+    fake.emit('canplay')
 
     expect(playCount).toBe(2)
     expect(player.musicState.url.value).toBe('https://x/b.mp3')
@@ -402,9 +487,11 @@ describe('musicPlayer 播放幂等（歌曲重复回归）', () => {
       origPlay()
     }
     player.playMusic('https://x/same.mp3', '同一首')
+    fake.emit('canplay')
     const first = playCount
     fake.emit('ended') // 模拟自然播完
     player.playMusic('https://x/same.mp3', '同一首')
+    fake.emit('canplay')
 
     expect(playCount).toBe(first + 1)
   })

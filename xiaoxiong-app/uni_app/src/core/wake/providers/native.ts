@@ -22,6 +22,9 @@ interface NativeWakeModule {
   onReady?(callback: (payload: { ready?: boolean } | boolean | string) => void): void
   /** 待唤醒态上行静音（唤醒前不调 ASR）：iOS 实现，Android 可缺省 */
   setStandbyMuted?(muted: boolean): void
+  /** 开口活动：检测到用户开口(rms超阈值)/静默时回调，用于说话压低播报+播放。iOS 实现。
+   *  DCloud 桥接形态不定(boolean/number)，回调体做归一化。 */
+  onVoiceActivity?(callback: (active: boolean | number) => void): void
 }
 
 /**
@@ -78,7 +81,7 @@ function loadPlugin(): NativeWakeModule | null {
 
 export function createNativeWakeProvider(
   wakeWords: readonly string[],
-  options: { lang?: string } = {}
+  options: { lang?: string; onVoiceActivity?: (active: boolean | number) => void } = {}
 ): WakeProvider {
   let plugin: NativeWakeModule | null = null
   let bound = false
@@ -108,6 +111,13 @@ export function createNativeWakeProvider(
         console.warn('[wake]', message)
       })
     } catch (e) { console.warn('[wake] onError 绑定失败', e) }
+    // 【2026-11-28】开口活动回调必须与 onWake 注册在同一个原生实例上：
+    // 之前在 appCapture 的另一个 requireNativePlugin 实例上注册，回调永远不来。
+    try {
+      instance.onVoiceActivity?.((active) => {
+        options.onVoiceActivity?.(active === true || active === 1)
+      })
+    } catch (e) { console.warn('[wake] onVoiceActivity 绑定失败', e) }
   }
 
   return {

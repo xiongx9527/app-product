@@ -50,6 +50,19 @@ describe('memoryExtraction 纯函数', () => {
       { key: '口味', value: '不吃辣' },
     ])
   })
+
+  it('分不了类的问数请求不入长期记忆（真机「记下年级和班级的数量」）', () => {
+    const input = JSON.stringify({
+      entries: [
+        { key: '年级和班级数量', value: '记下年级和班级的数量' },
+        { key: '统计结果', value: '统计一下各年级的班级数量' },
+        { key: '作息', value: '七点起床' },
+      ],
+    })
+    const got: ExtractedMemory[] = parseExtractorInput(input)
+    // 两条问数请求落到兜底「偏好」= 分不了类，被拒收；合法偏好保留
+    expect(got).toEqual([{ key: '作息', value: '七点起床' }])
+  })
 })
 
 describe('createMemoryExtractor 离线（stub）短路', () => {

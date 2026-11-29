@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { FloatPositionKey } from '@/core/adaptation/floatLayer'
-import { SUBTITLE_FONT_SIZE_OPTIONS, SUBTITLE_COLOR_OPTIONS, AUTO_CHECK_INTERVAL_OPTIONS, DEFAULT_DUCK_LEVEL, DUCK_LEVEL_OPTIONS, DUCK_LEVEL_PERCENT, type DuckLevel } from '@/core/config/constants'
+import { SUBTITLE_FONT_SIZE_OPTIONS, SUBTITLE_COLOR_OPTIONS, AUTO_CHECK_INTERVAL_OPTIONS, DEFAULT_DUCK_LEVEL, DUCK_LEVEL_OPTIONS, DUCK_LEVEL_PERCENT, DUCK_SENSITIVITY_OPTIONS, DUCK_SENSITIVITY_RMS, DEFAULT_DUCK_SENSITIVITY, DEFAULT_DUCK_RELEASE_MS, type DuckLevel, type DuckSensitivity } from '@/core/config/constants'
 import {
   LANGUAGE_OPTIONS,
   TIMEZONE_OPTIONS,
@@ -14,7 +14,7 @@ import {
   resetVoice,
 } from '@/core/config'
 import { t } from '@/core/i18n'
-import { setDuckConfig, setAecUserEnabled } from '@/core/audio/appCapture'
+import { setDuckConfig, setDuckParams, setAecUserEnabled } from '@/core/audio/appCapture'
 import { restartGatewayViaNative, waitGatewayAlive } from '@/core/transport/gatewayControl'
 import { refreshDuckVolume } from '@/core/audio/musicPlayer'
 import { secureRequest } from '@/core/transport/secureRequest'
@@ -148,6 +148,8 @@ function onResetDialog(): void {
   const playback = createDefaultPlayback()
   appConfig.general.interruptDuck = true
   appConfig.general.duckLevel = DEFAULT_DUCK_LEVEL
+  appConfig.general.duckSensitivity = DEFAULT_DUCK_SENSITIVITY
+  appConfig.general.duckReleaseMs = DEFAULT_DUCK_RELEASE_MS
   appConfig.general.bargeIn = false
   appConfig.general.aecEnabled = true
   appConfig.playback.finalizeMaxChars = playback.finalizeMaxChars
@@ -400,6 +402,16 @@ function onDuckLevelChange(v: string): void {
   applyDuckConfig()
   refreshDuckVolume() // 播报中改档位：背景音乐音量立即按新档位生效
 }
+// 【2026-11-28】唤醒检测灵敏度档位（越高越灵敏、轻声也能触发 duck 让 KWS 听清唤醒词）
+const duckSensitivityOptions = computed(() => DUCK_SENSITIVITY_OPTIONS.map((level) => ({
+  value: level,
+  label: t(`settings.general.duckSens${level.charAt(0).toUpperCase()}${level.slice(1)}`),
+})))
+function onDuckSensitivityChange(v: string): void {
+  appConfig.general.duckSensitivity = v as DuckSensitivity
+  persistConfig()
+  applyDuckConfig()
+}
 function onInterruptDuckChange(on: boolean): void {
   appConfig.general.interruptDuck = on
   persistConfig()
@@ -407,11 +419,6 @@ function onInterruptDuckChange(on: boolean): void {
 }
 function onBargeInChange(on: boolean): void {
   appConfig.general.bargeIn = on
-  persistConfig()
-  applyDuckConfig()
-}
-function onAecChange(on: boolean): void {
-  appConfig.general.aecEnabled = on
   persistConfig()
   applyDuckConfig()
 }
@@ -439,6 +446,18 @@ const mcpRetryOptions = computed(() =>
 function onMcpRetryChange(v: string): void {
   const n = Number(v)
   appConfig.mcp.retryCount = Number.isInteger(n) && n >= 0 && n <= 10 ? n : 2
+  persistConfig()
+}
+/** MCP session 探活间隔：定期列工具检查 session 是否失效（服务端重启后自动重连），缺省 30s。 */
+const mcpSessionCheckOptions = computed(() =>
+  [5000, 10000, 30000, 60000, 120000, 300000].map((n) => ({
+    value: String(n),
+    label: n < 60000 ? t('settings.mcp.sessionCheckSec', { sec: n / 1000 }) : t('settings.mcp.sessionCheckMin', { min: n / 60000 }),
+  }))
+)
+function onMcpSessionCheckChange(v: string): void {
+  const n = Number(v)
+  appConfig.mcp.sessionCheckMs = Number.isFinite(n) && n >= 5000 && n <= 300000 ? n : 30000
   persistConfig()
 }
 /** 打开 MCP 已注册工具列表页（网关从固定 server 发现的工具清单）。 */
@@ -473,11 +492,16 @@ function openAccounts(): void {
 function applyDuckConfig(): void {
   try {
     setDuckConfig(
-      appConfig.general.interruptDuck !== false,
+      true, // 开口避让强制开启、无开关（用户定稿）
       DUCK_LEVEL_PERCENT[appConfig.general.duckLevel ?? 'medium'],
       appConfig.general.bargeIn === true,
     )
-    setAecUserEnabled(appConfig.general.aecEnabled === true)
+    const sens = appConfig.general.duckSensitivity ?? DEFAULT_DUCK_SENSITIVITY
+    setDuckParams(
+      DUCK_SENSITIVITY_RMS[sens] ?? DUCK_SENSITIVITY_RMS[DEFAULT_DUCK_SENSITIVITY],
+      appConfig.general.duckReleaseMs ?? DEFAULT_DUCK_RELEASE_MS,
+    )
+    setAecUserEnabled(true) // AEC 必须常开，不再受设置控制
   } catch { /* 旧基座无此接口，忽略 */ }
 }
 
@@ -780,18 +804,7 @@ watch(
       </view>
       <template v-if="isOpen('dialog')">
         <!-- 音频开关放最前，展开对话设置即可见（之前在服务设置，用户以为没了） -->
-        <!-- 中断前 duck：播报中检测人声开口时压低播报/媒体给 KWS 让路（打断/插话都适用） -->
-        <view class="setting-row">
-          <view class="setting-text">
-            <text class="row-label">{{ t('settings.general.interruptDuck') }}</text>
-            <text class="hint">{{ t('settings.general.interruptDuckHint') }}</text>
-          </view>
-          <switch
-            :checked="appConfig.general.interruptDuck !== false"
-            color="#6c8cff"
-            @change="(e: any) => onInterruptDuckChange(e.detail.value)"
-          />
-        </view>
+        <!-- 开口避让强制开启、无开关（用户定稿）：说话压低播报+播放永远生效，强度仍由下方「避让音量大小」控制 -->
         <!-- duck 强度：三种 duck 共用的压低程度；与其它下拉一致用 sub 容器平铺 -->
         <view class="sub">
           <SelectRow
@@ -800,6 +813,16 @@ watch(
             :options="duckLevelOptions"
             :model-value="appConfig.general.duckLevel ?? 'medium'"
             @update:model-value="onDuckLevelChange"
+          />
+        </view>
+        <!-- 【2026-11-28】唤醒检测灵敏度：播报期检测人声压低播报给 KWS 让路的门槛 -->
+        <view class="sub">
+          <SelectRow
+            :title="t('settings.general.duckSensitivity')"
+            :hint="t('settings.general.duckSensitivityHint')"
+            :options="duckSensitivityOptions"
+            :model-value="appConfig.general.duckSensitivity ?? 'medium'"
+            @update:model-value="onDuckSensitivityChange"
           />
         </view>
         <!-- 插话开关：默认关（播报期静音、只靠 KWS 打断）；开则恢复播报期上行+插话入队 -->
@@ -812,18 +835,6 @@ watch(
             :checked="appConfig.general.bargeIn === true"
             color="#6c8cff"
             @change="(e: any) => onBargeInChange(e.detail.value)"
-          />
-        </view>
-        <!-- 硬件 AEC 开关：开=采集全程用系统 AEC（含播报期），默认开启；四场景实验证明不影响唤醒命中率 -->
-        <view class="setting-row">
-          <view class="setting-text">
-            <text class="row-label">{{ t('settings.playback.aecEnabled') }}</text>
-            <text class="hint">{{ t('settings.playback.aecEnabledHint') }}</text>
-          </view>
-          <switch
-            :checked="appConfig.general.aecEnabled === true"
-            color="#6c8cff"
-            @change="(e: any) => onAecChange(e.detail.value)"
           />
         </view>
         <view class="setting-row column">
@@ -1154,6 +1165,13 @@ watch(
           @update:model-value="onMcpRetryChange"
         />
         <text class="hint">{{ t('settings.mcp.retryHint') }}</text>
+        <text class="row-label">{{ t('settings.mcp.sessionCheck.title') }}</text>
+        <SelectRow
+          :options="mcpSessionCheckOptions"
+          :model-value="String(appConfig.mcp.sessionCheckMs)"
+          @update:model-value="onMcpSessionCheckChange"
+        />
+        <text class="hint">{{ t('settings.mcp.sessionCheckHint') }}</text>
         <view class="entry" @tap="openMcpTools">
           <view class="row-text">
             <text class="row-label">{{ t('settings.mcp.toolsEntry') }}</text>

@@ -10,6 +10,9 @@ import {
   DEFAULT_AUTO_CHECK_MS,
   DUCK_LEVEL_OPTIONS,
   DEFAULT_DUCK_LEVEL,
+  DUCK_SENSITIVITY_OPTIONS,
+  DEFAULT_DUCK_SENSITIVITY,
+  DEFAULT_DUCK_RELEASE_MS,
 } from './constants'
 import { FLOAT_POSITION_PRESETS, type FloatPositionKey } from '../adaptation/floatLayer'
 import type { AppConfig, GeneralConfig, MemoryConfig, McpConfig, McpServerConfig, McpTransport, PlaybackConfig, PlaybackSource, RecommendConfig, ServiceMode, SkillConfig, TimeoutsConfig, VoiceProviderKind, VoiceProviderSettings, VoiceServiceConfig } from './types'
@@ -140,7 +143,8 @@ function createDefaultSkill(): SkillConfig {
 function createDefaultGeneral(): GeneralConfig {
   return {
     autoConnect: true, theme: 'default', autoCheck: false, autoCheckMs: DEFAULT_AUTO_CHECK_MS,
-    duckLevel: DEFAULT_DUCK_LEVEL, interruptDuck: true, bargeIn: false, aecEnabled: true,
+    duckLevel: DEFAULT_DUCK_LEVEL, duckSensitivity: DEFAULT_DUCK_SENSITIVITY,
+    duckReleaseMs: DEFAULT_DUCK_RELEASE_MS, interruptDuck: true, bargeIn: false, aecEnabled: true,
   }
 }
 
@@ -162,13 +166,20 @@ function normalizeGeneral(raw: unknown): GeneralConfig {
   const duckLevel = DUCK_LEVEL_OPTIONS.includes(source.duckLevel as (typeof DUCK_LEVEL_OPTIONS)[number])
     ? (source.duckLevel as GeneralConfig['duckLevel'])
     : DEFAULT_DUCK_LEVEL
+  const duckSensitivity = DUCK_SENSITIVITY_OPTIONS.includes(source.duckSensitivity as (typeof DUCK_SENSITIVITY_OPTIONS)[number])
+    ? (source.duckSensitivity as GeneralConfig['duckSensitivity'])
+    : DEFAULT_DUCK_SENSITIVITY
+  // 释放窗：合法 100–5000ms，缺省/非法回退默认（配置来自用户设置，代码不硬编码业务值）
+  const duckReleaseMs = typeof source.duckReleaseMs === 'number' && Number.isFinite(source.duckReleaseMs)
+    && source.duckReleaseMs >= 100 && source.duckReleaseMs <= 5000
+    ? Math.floor(source.duckReleaseMs) : DEFAULT_DUCK_RELEASE_MS
   const interruptDuck =
     typeof source.interruptDuck === 'boolean' ? source.interruptDuck : createDefaultGeneral().interruptDuck
   const bargeIn =
     typeof source.bargeIn === 'boolean' ? source.bargeIn : createDefaultGeneral().bargeIn
   const aecEnabled =
     typeof source.aecEnabled === 'boolean' ? source.aecEnabled : createDefaultGeneral().aecEnabled
-  return { autoConnect, theme, autoCheck, autoCheckMs, duckLevel, interruptDuck, bargeIn, aecEnabled }
+  return { autoConnect, theme, autoCheck, autoCheckMs, duckLevel, duckSensitivity, duckReleaseMs, interruptDuck, bargeIn, aecEnabled }
 }
 
 /** 记忆设置默认值：自动记忆（自动抽取）默认关闭，手动指令不受此开关影响。 */
@@ -197,11 +208,13 @@ function normalizeMemory(raw: unknown): MemoryConfig {
 
 /** MCP 连接失败重试次数缺省值：真机偶发 fetch failed（设备网络抖动），重试 2 次自愈。 */
 const DEFAULT_MCP_RETRY_COUNT = 2
+/** MCP session 定时探活间隔缺省：30s。服务端重启后 session 失效靠它自动发现并重连。 */
+const DEFAULT_MCP_SESSION_CHECK_MS = 30000
 
 /** MCP 服务器列表默认值：总开关默认开启（保持与历史行为一致：列表里有启用项即连接），列表为空。 */
 function createDefaultMcp(): McpConfig {
   // 传输协议默认 Streamable HTTP：单端点 POST，无 SSE 长连接，公网/移动网络下握手更稳。
-  return { enabled: true, transport: 'http', retryCount: DEFAULT_MCP_RETRY_COUNT, servers: [] }
+  return { enabled: true, transport: 'http', retryCount: DEFAULT_MCP_RETRY_COUNT, sessionCheckMs: DEFAULT_MCP_SESSION_CHECK_MS, servers: [] }
 }
 
 const MCP_TRANSPORTS: McpTransport[] = ['stdio', 'sse', 'http']
@@ -256,9 +269,13 @@ function normalizeMcp(raw: unknown): McpConfig {
   const rawRetry = Number(source.retryCount)
   const retryCount = Number.isInteger(rawRetry) && rawRetry >= 0 && rawRetry <= 10
     ? rawRetry : DEFAULT_MCP_RETRY_COUNT
+  // session 探活间隔：5s~300s 的整数毫秒，非法回退 30s。
+  const rawCheck = Number(source.sessionCheckMs)
+  const sessionCheckMs = Number.isFinite(rawCheck) && rawCheck >= 5000 && rawCheck <= 300000
+    ? rawCheck : DEFAULT_MCP_SESSION_CHECK_MS
   const list = Array.isArray(source.servers) ? source.servers : []
   const servers = list.map(normalizeMcpServer).filter((s): s is McpServerConfig => s !== null)
-  return { enabled, transport, retryCount, servers }
+  return { enabled, transport, retryCount, sessionCheckMs, servers }
 }
 
 /** 归一化 Skill 动态加载配置：开关 boolean、重试次数 0-10 整数，非法回退默认。 */

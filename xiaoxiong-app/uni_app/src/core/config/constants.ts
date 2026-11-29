@@ -45,6 +45,28 @@ export const DUCK_LEVEL_PERCENT: Record<DuckLevel, number> = {
 }
 export const DEFAULT_DUCK_LEVEL: DuckLevel = 'medium'
 
+/**
+ * 【2026-11-28】唤醒检测灵敏度档位：控制播报期"检测人声开口压低播报给 KWS 让路"的
+ * 能量门槛（rms）。灵敏度越高门槛越低、轻声也能触发 duck 让 KWS 听清唤醒词。
+ * 档位是真相源（设置页可选），下发到原生时转成具体阈值数值——代码不硬编码阈值。
+ */
+export const DUCK_SENSITIVITY_OPTIONS = ['high', 'medium', 'low'] as const
+export type DuckSensitivity = (typeof DUCK_SENSITIVITY_OPTIONS)[number]
+/** 各灵敏度对应的 rms 检测门槛（2026-11-29 真机 VOICE-PROBE 铁证标定）：
+ *  VPIO 系统 AEC 常开后，播报回声被消掉、播报期麦克风底噪实测 0.0000~0.0049；
+ *  真人说话（非播报期）rms 0.046~0.062。旧阈值 0.003/0.005/0.008 落在底噪里，
+ *  导致播报自己的残留回声就能触发 duck → 音量 0.70↔0.175 自激振荡（"自己压低自己"）。
+ *  故上移到 0.010/0.016/0.025：底噪不触发、真人说话仍能触发。
+ *  存量用户存的是档位名，改映射即生效，无需改配置。 */
+export const DUCK_SENSITIVITY_RMS: Record<DuckSensitivity, number> = {
+  high: 0.010,
+  medium: 0.016,
+  low: 0.025,
+}
+export const DEFAULT_DUCK_SENSITIVITY: DuckSensitivity = 'high'
+/** duck 检测到人声后保持压低的时间（毫秒），配置化；默认 800ms。 */
+export const DEFAULT_DUCK_RELEASE_MS = 800
+
 /** 把任意输入收敛到列表里的合法时区，非法或缺省回退东 8 区 */
 export function normalizeTimezone(value: unknown): string {
   const raw = String(value ?? '').trim()

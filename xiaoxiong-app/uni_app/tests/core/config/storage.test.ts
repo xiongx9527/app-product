@@ -176,7 +176,7 @@ describe('app config', () => {
 
   it('默认 mcp：开启、传输 http、空列表', () => {
     const config = createDefaultConfig()
-    expect(config.mcp).toEqual({ enabled: true, transport: 'http', retryCount: 2, servers: [] })
+    expect(config.mcp).toEqual({ enabled: true, transport: 'http', retryCount: 2, sessionCheckMs: 30000, servers: [] })
   })
 
   it('mcp 传输协议：只认 sse / http，缺失或非法回退 http', () => {
@@ -231,7 +231,7 @@ describe('app config', () => {
 
   it('normalizeMcp 对缺失/非数组回落到空列表', () => {
     const config = normalizeConfig({ mcp: 'not-an-object' })
-    expect(config.mcp).toEqual({ enabled: true, transport: 'http', retryCount: 2, servers: [] })
+    expect(config.mcp).toEqual({ enabled: true, transport: 'http', retryCount: 2, sessionCheckMs: 30000, servers: [] })
   })
 
   it('MCP 连接重试次数：0 合法、越界/非整数回退默认 2', () => {
@@ -240,5 +240,12 @@ describe('app config', () => {
     expect(normalizeConfig({ mcp: { retryCount: 99 } }).mcp.retryCount).toBe(2)
     expect(normalizeConfig({ mcp: { retryCount: -1 } }).mcp.retryCount).toBe(2)
     expect(normalizeConfig({ mcp: { retryCount: 2.5 } }).mcp.retryCount).toBe(2)
+  })
+  it('MCP session 检查间隔归一化：5s~300s，非法回退 30s', () => {
+    expect(normalizeConfig({ mcp: { sessionCheckMs: 5000 } }).mcp.sessionCheckMs).toBe(5000)
+    expect(normalizeConfig({ mcp: { sessionCheckMs: 60000 } }).mcp.sessionCheckMs).toBe(60000)
+    expect(normalizeConfig({ mcp: { sessionCheckMs: 1000 } }).mcp.sessionCheckMs).toBe(30000)
+    expect(normalizeConfig({ mcp: { sessionCheckMs: 999999 } }).mcp.sessionCheckMs).toBe(30000)
+    expect(normalizeConfig({ mcp: { sessionCheckMs: 'abc' } }).mcp.sessionCheckMs).toBe(30000)
   })
 })

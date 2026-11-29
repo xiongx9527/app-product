@@ -164,6 +164,27 @@ describe('preference skill：偏好句「问一句再记」', () => {
     expect(saved[0].key).toBe('运动') // 词表分类，不受 LLM 的「下来」影响
   })
 
+  it('分不了类的问数请求：确认分支不落库、不口播、交还 LLM（consumed:false）', async () => {
+    const { ctx, saved, spoken } = makeCtx()
+    const skill = preferenceSkill.create(ctx)
+    // 暂存一个落兜底「偏好」的模糊偏好句（「喜欢那个」不在任何词表），再肯定确认
+    await skill.onFinalize?.('我喜欢那个')
+    skill.onAgentReply?.('', '')
+    const r = await skill.onFinalize?.('要记下来')
+    expect(r?.consumed).toBe(false)
+    expect(saved).toHaveLength(0)
+    expect(spoken.some((t) => t.includes('已记住') || t.includes('归不到'))).toBe(false)
+  })
+
+  it('分不了类的记住指令：直连不落库、不口播、交还 LLM（返回 undefined）', async () => {
+    const { ctx, saved, spoken } = makeCtx()
+    const skill = preferenceSkill.create(ctx)
+    const r = await skill.onDirectCommand?.('记住年级和班级的数量')
+    expect(r).toBeUndefined()
+    expect(saved).toHaveLength(0)
+    expect(spoken).toHaveLength(0)
+  })
+
   it('name/description 可读：description 是能力描述（不含「遇到喜欢就」硬规则）', () => {
     expect(preferenceSkill.name).toBeTruthy()
     const desc = preferenceSkill.description('zh-CN')

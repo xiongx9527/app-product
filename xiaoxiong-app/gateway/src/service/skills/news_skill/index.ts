@@ -10,6 +10,8 @@
  * 挂给通用执行器；用户报号后执行器回调 playExternalVideo 回到这里抽音轨播放。
  */
 import { detectNewsCommand, detectNewsNextCommand } from './detect'
+import { parseSelection } from '../../content/selection'
+import { bargeDiag } from '../../../diagLog'
 import { pickNewsI18n } from './i18n'
 import { createNewsVideoSource, cleanNewsTitle } from './news'
 import type { NewsVideoSourceLike, NewsVideoCandidate } from './news'
@@ -17,7 +19,14 @@ import type { Skill, SkillContext, SkillModule } from '../types'
 
 function makeNewsSkill(ctx: SkillContext, source: NewsVideoSourceLike): Skill {
   // 当前批次候选 + 正在播的下标（-1 未开始）；「下一条」据此接着切。
-  let playback: { items: NewsVideoCandidate[]; index: number; keyword: string | null } | null = null
+  // resolved: 预热时解析出的音频直链按 bvid 缓存——B站直链签名带时间戳，两次 resolveBvid
+  // 拿到的 url 不同 → adtsKey 不同 → 预热的是 keyA、播放下发的是 keyB（未预热）→ 下载卡12秒。
+  let playback: {
+    items: NewsVideoCandidate[]
+    index: number
+    keyword: string | null
+    resolved: Record<string, string>
+  } | null = null
 
   const clearPlayback = () => { playback = null }
 
@@ -25,11 +34,17 @@ function makeNewsSkill(ctx: SkillContext, source: NewsVideoSourceLike): Skill {
   async function playVideo(c: { bvid?: string; title: string; cover?: string }): Promise<void> {
     const i = pickNewsI18n(ctx.lang)
     if (!c.bvid) return
-    const video = await source.resolveBvid({ bvid: c.bvid, title: c.title, cover: c.cover })
+    // 【2026-11-28】优先复用预热时缓存的直链：B站签名 url 两次解析不同 → adtsKey 不同 →
+    // 预热 keyA、下发 keyB 导致下载卡 12 秒。缓存保证预热与下发用的是同一条 url/同一个 key。
+    const cachedUrl = playback?.resolved[c.bvid]
+    const video = cachedUrl
+      ? { url: cachedUrl, title: c.title, cover: c.cover }
+      : await source.resolveBvid({ bvid: c.bvid, title: c.title, cover: c.cover })
     if (!video?.url) {
       await ctx.speak(i.unavailable())
       return
     }
+    if (playback && !cachedUrl) playback.resolved[c.bvid] = video.url
     const title = cleanNewsTitle(video.title) || c.title
     // 同步「正在播第几条」，后续「下一条」从这条往后切。
     if (playback) {
@@ -46,6 +61,9 @@ function makeNewsSkill(ctx: SkillContext, source: NewsVideoSourceLike): Skill {
       title,
       ...(video.cover ? { cover: video.cover } : {}),
       ...(ctx.mediaTools ? { audioPath: `music/s/${ctx.mediaTools.adtsKey(video.url)}.aac` } : {}),
+      // 【2026-11-28】确认句 TTS 与媒体同启抢焦点：让媒体起播即压低给播报让路，
+      // 播报结束前端 duckMusic(false) 恢复。与音乐 MediaPlaybackCapability 路径一致。
+      duck: true,
     })
   }
 
@@ -60,7 +78,7 @@ function makeNewsSkill(ctx: SkillContext, source: NewsVideoSourceLike): Skill {
         await ctx.speak(i.none(keyword ?? undefined))
         return
       }
-      playback = { items: candidates, index: -1, keyword }
+      playback = { items: candidates, index: -1, keyword, resolved: {} }
       if (candidates.length === 1) {
         await playVideo(candidates[0])
         return
@@ -71,6 +89,23 @@ function makeNewsSkill(ctx: SkillContext, source: NewsVideoSourceLike): Skill {
         keyword ?? '',
       )
       ctx.content?.clearDeals()
+      // 【2026-11-28】列候选后后台预热音轨：转封装(B站 fMP4→ADTS)实测要 12 秒，
+      // 若等用户说"第一条"才开始，uni.downloadFile 会超时、播放器卡在"准备中"没声音。
+      // 趁口播候选列表的十几秒后台提前转封装，用户选时文件已就绪、秒播。
+      if (ctx.mediaTools) {
+        for (const c of candidates) {
+          void (async () => {
+            try {
+              const v = await source.resolveBvid({ bvid: c.bvid ?? '', title: c.title, cover: c.cover })
+              if (v?.url) {
+                // 缓存预热用的直链：选中时 playVideo 复用同一条 url → 同一个 adtsKey → 命中预热文件
+                if (c.bvid && playback) playback.resolved[c.bvid] = v.url
+                await ctx.mediaTools!.ensureAdts(v.url)
+              }
+            } catch { /* 预热失败不影响选中后的重试 */ }
+          })()
+        }
+      }
       await ctx.speak(i.candidates(candidates.map((c) => c.title)) + i.chooseHint())
     } catch {
       await ctx.speak(i.unavailable())
@@ -98,6 +133,21 @@ function makeNewsSkill(ctx: SkillContext, source: NewsVideoSourceLike): Skill {
       if (playback && detectNewsNextCommand(text)) {
         await playNext()
         return { consumed: true }
+      }
+      // 【2026-11-28】"第一条/第二条"选条：这句不含新闻词，detectNewsCommand 命中不了，
+      // 旧版只能靠通用 content 候选链路（播报期 pb=true 时可能走不到）→ 用户选了却没播放新闻。
+      // 这里在 skill 内直接解析刚列出的候选，命中就抽音轨播放，确定性消费。
+      if (playback && playback.items.length > 1) {
+        const cands = playback.items.map((c) => ({ title: c.title }))
+        const idx = parseSelection(text, cands)
+        // 【常驻诊断】新闻选条：看 playback 是否在、解析出第几条，定位"选了不播放"
+        bargeDiag(`NEWS-SELECT text="${text}" playback=${!!playback} items=${playback.items.length} idx=${idx}`)
+        if (idx !== null && idx >= 0 && idx < playback.items.length) {
+          await playVideo(playback.items[idx])
+          return { consumed: true }
+        }
+      } else if (playback) {
+        bargeDiag(`NEWS-SELECT SKIP items=${playback.items.length} (需>1)`)
       }
       const cmd = detectNewsCommand(text)
       if (!cmd) return undefined

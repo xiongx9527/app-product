@@ -2394,10 +2394,12 @@ describe('LLM 超时兜底与队列续跑（回归：排队卡死）', () => {
     await speakUtterance(h) // 首句 → LLM 超时 → 失败路径
     await sleep(150)
 
-    // LLM 失败兜底改为 client.cue('llm-error')（本地 mp3），因为 TTS 可能也坏了
+    // LLM 失败兜底：client.cue('llm-error')（本地 mp3）+ 助手框文字（llm.delta）
     expect(h.events.some((e) => e.type === 'client.cue' && (e as Extract<ServerEvent, { type: 'client.cue' }>).cue === 'llm-error')).toBe(true)
-    // 不发 TTS 兜底文案（旧行为是 llmUnavailable 文本）
-    expect(texts(h)).not.toContain('这边一时没接上，你稍后再问我一次好吗？')
+    // 2026-11-27：助手框必须给文字反馈（此前只发 llm.done 导致助手框空白，
+    // 用户看到「还在想」后什么都没有）。TTS 不可用时用 llm.delta 显示兜底文案。
+    // 2026-11-28：文案与 llm-error.mp3 预生成文案统一，避免「播的和显示的不一致」。
+    expect(texts(h)).toContain('回答出了问题，请稍后再问我一次。')
 
     // 关键：会话不卡死——下一轮说话仍能触发 agent（queue/processing 没被卡住）
     await speakUtterance(h)

@@ -139,7 +139,7 @@ export function createVoiceConnection(ws: WebSocket, req: IncomingMessage, deps:
       resolveVoice: (voice, timeouts) => resolveCapabilityConfig(voice, config, timeouts),
       createAsr,
       createTts,
-      agentFactory: (llm, lang, timezone, locationProvider, memoryStore, memoryContext, requestLocation, getNowPlaying, autoMemory, mcpServers, mcpRetryCount, autoLearnEngine, promptAddon, getDetailContext, onReport) =>
+      agentFactory: (llm, lang, timezone, locationProvider, memoryStore, memoryContext, requestLocation, getNowPlaying, autoMemory, mcpServers, mcpRetryCount, mcpSessionCheckMs, autoLearnEngine, promptAddon, getDetailContext, onReport) =>
         createAgentService(
           { llm, timeZone: timezone },
           lang,
@@ -151,6 +151,7 @@ export function createVoiceConnection(ws: WebSocket, req: IncomingMessage, deps:
           autoMemory,
           mcpServers,
           mcpRetryCount,
+          mcpSessionCheckMs,
           autoLearnEngine,
           promptAddon,
           getDetailContext,

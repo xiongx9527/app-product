@@ -18,7 +18,7 @@ export interface MusicI18n {
 
 export const musicI18n: Record<string, MusicI18n> = {
   'zh-CN': {
-    playing: (title) => `正在为你播放：${title}。`,
+    playing: (title) => `正在准备为你播放：${title}，请稍等。`,
     switched: (title) => `已为你切换到：${title}。`,
     notFound: (spoken) => (spoken ? '没找到这段内容，换个名字试试？' : '没找到这首歌，换个名字或歌手试试？'),
     notImplemented: (kind) => `播放源「${kind}」尚未实现，暂不可用，请到设置里改用「百度搜索」。`,
@@ -31,7 +31,7 @@ export const musicI18n: Record<string, MusicI18n> = {
     switchedOther: () => '没找到同类型的其它内容，给你换点别的。',
   },
   en: {
-    playing: (title) => `Now playing: ${title}.`,
+    playing: (title) => `Preparing to play: ${title}. Please hold on.`,
     switched: (title) => `Switched to: ${title}.`,
     notFound: (spoken) => (spoken ? "Couldn't find that content. Try another name?" : "Couldn't find that song. Try another title or artist?"),
     notImplemented: (kind) => `The music source "${kind}" is not yet available. Please switch to "Baidu Search" in settings.`,

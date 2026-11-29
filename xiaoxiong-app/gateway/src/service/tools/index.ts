@@ -1,6 +1,7 @@
 import type { Lang } from '../../protocol'
 import type { McpServerConfig } from '../../protocol'
 import { bargeDiag } from '../../diagLog'
+import { withRetry } from '../../retry'
 import type { Toolkit, Tool } from '@agentscope-ai/agentscope/tool'
 import { StdioMCPClient, HTTPMCPClient } from '@agentscope-ai/agentscope/mcp'
 import { Toolkit as ToolkitImpl } from '@agentscope-ai/agentscope/tool'
@@ -89,6 +90,10 @@ export function createToolkit(
 export interface McpClientHandle {
   name: string
   close(): Promise<void>
+  /** 【2026-11-27】探活：列一次工具，session 失效会抛错（Session not found） */
+  probe(): Promise<boolean>
+  /** 【2026-11-27】重连：close 旧连接 + connect 建新 session（同一实例，工具引用不变） */
+  reconnect(): Promise<void>
 }
 
 /** Promise 超时包裹：超过 ms 即 reject，避免某个 MCP 服务器连不上把会话卡死。 */
@@ -143,7 +148,25 @@ async function connectOneMcpServer(
     enabledTools: s.enabledTools,
     disabledTools: s.disabledTools,
   })
-  return { name: s.name, close: () => client.close() }
+  // 探活：列一次工具。stateful 客户端持旧 session 时，服务端重启后会抛 Session not found。
+  // HTTPMCPClient 有 listTools，StdioMCPClient 没有同语义方法——stdio 本地进程不重启，探活恒真。
+  const probe = async (): Promise<boolean> => {
+    try {
+      if (typeof (client as HTTPMCPClient).listTools === 'function') {
+        await withTimeout((client as HTTPMCPClient).listTools(), 8000, s.name)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+  // 重连：同一 client 实例 close+connect，toolkit 里注册的 MCPTool 通过 getClient:()=>this.client
+  // 自动拿到新连接，无需重新注册工具。stdio 进程无需重连（探活恒真不会走到这）。
+  const reconnect = async (): Promise<void> => {
+    await client.close()
+    await withTimeout(client.connect(), 12000, s.name)
+  }
+  return { name: s.name, close: () => client.close(), probe, reconnect }
 }
 
 /**
@@ -164,25 +187,20 @@ export async function registerMcpServers(
   bargeDiag(`MCP-REGISTER start servers=${servers.length} retry=${retries}`)
   for (const s of servers) {
     const t0 = Date.now()
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      if (attempt === 0) bargeDiag(`MCP-CONNECT name=${s.name} transport=${s.transport} url=${s.url ?? ''}`)
-      try {
+    bargeDiag(`MCP-CONNECT name=${s.name} transport=${s.transport} url=${s.url ?? ''}`)
+    const r = await withRetry(
+      async (attempt) => {
         const handle = await connectOneMcpServer(toolkit, s)
         clients.push(handle)
         const toolCount = (toolkit as unknown as { tools?: unknown[] }).tools?.length ?? -1
         bargeDiag(`MCP-READY name=${s.name} tools=${toolCount} ms=${Date.now() - t0} attempt=${attempt}`)
-        break
-      } catch (e) {
-        const err = (e as Error).message
-        if (attempt < retries) {
-          const backoff = Math.min(500 * 2 ** attempt, 5000)
-          bargeDiag(`MCP-RETRY name=${s.name} attempt=${attempt + 1}/${retries} backoff=${backoff}ms err=${err}`)
-          await new Promise((r) => setTimeout(r, backoff))
-        } else {
-          bargeDiag(`MCP-FAIL name=${s.name ?? '未命名'} ms=${Date.now() - t0} attempts=${attempt + 1} err=${err}`)
-          console.warn(`[mcp] 连接服务器「${s.name ?? '未命名'}」失败（重试 ${retries} 次后），已跳过：`, err)
-        }
-      }
+        return handle
+      },
+      { label: `MCP:${s.name}`, maxAttempts: retries },
+    )
+    if (r.error) {
+      bargeDiag(`MCP-FAIL name=${s.name ?? '未命名'} ms=${Date.now() - t0} attempts=${r.attempts} err=${r.error} skipped=${r.skipped}`)
+      if (!r.skipped) console.warn(`[mcp] 连接服务器「${s.name ?? '未命名'}」失败（重试 ${retries} 次后），已跳过：`, r.error)
     }
   }
   bargeDiag(`MCP-DONE clients=${clients.length}`)
