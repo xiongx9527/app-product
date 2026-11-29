@@ -4867,6 +4867,18 @@ function isoLocal(ts){
   return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());
 }
 function epochLocal(v){ return v ? Math.floor(new Date(v).getTime()/1000) : null; }
+// 在线用户等只读展示用：精确到秒（YYYY-MM-DD HH:MM:SS），不改 datetime-local 用的 isoLocal
+function fmtTimeSec(ts){
+  if(!ts) return '—';
+  const d=new Date(ts*1000), p=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+// API Key 有效期等按分钟设置的展示：空格到分（YYYY-MM-DD HH:MM）
+function fmtTimeMin(ts){
+  if(!ts) return '—';
+  const d=new Date(ts*1000), p=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
+}
 
 function buildUserManage(box){
   box.innerHTML=`<div class="subtabs" id="acctSubTabs">
@@ -4925,7 +4937,7 @@ async function loadSessions(){
     '<div class="hint" style="margin-bottom:10px">'+esc(t('sec.onlineHint'))+(d.ttl_days?(' · '+esc(t('sec.sessionTtl'))+': '+d.ttl_days+esc(t('sec.dayUnit'))):'')+'</div>'+
     '<div class="row" style="margin-bottom:10px"><button id="sessionRefresh">'+esc(t('common.refresh'))+'</button></div>'+
     '<table class="admin-table"><thead><tr><th>'+esc(t('sec.sessUser'))+'</th><th>'+esc(t('sec.sessLogin'))+'</th><th>'+esc(t('sec.sessExpire'))+'</th><th>'+esc(t('sec.sessId'))+'</th><th style="text-align:right">'+esc(t('common.action'))+'</th></tr></thead><tbody>'+
-    (all.length? all.map(s=>'<tr><td class="col-name">'+esc(s.username)+(s.is_me?' <span class="hint">'+esc(t('sec.sessMe'))+'</span>':'')+'</td><td>'+esc(isoLocal(s.created_at))+'</td><td>'+esc(isoLocal(s.expires_at))+'</td><td><code>'+esc(s.sid)+'</code></td><td class="col-actions">'+
+    (all.length? all.map(s=>'<tr><td class="col-name">'+esc(s.username)+(s.is_me?' <span class="hint">'+esc(t('sec.sessMe'))+'</span>':'')+'</td><td>'+esc(fmtTimeSec(s.created_at))+'</td><td>'+esc(fmtTimeSec(s.expires_at))+'</td><td><code>'+esc(s.sid)+'</code></td><td class="col-actions">'+
       (s.is_me? '<span class="hint">—</span>' : '<button class="sec danger" data-sid="'+esc(s.sid)+'" data-op="revoke">'+esc(t('sec.revoke'))+'</button>')+
       '</td></tr>').join('') : '<tr><td colspan="5" class="hint">'+esc(t('rate.empty'))+'</td></tr>')+'</tbody></table></div>';
   const rf=document.getElementById('sessionRefresh'); if(rf) rf.onclick=()=>loadSessions();
@@ -5097,7 +5109,7 @@ async function loadApiKeys(page){
   if(!all.length){ box.innerHTML='<table class="admin-table"><thead><tr><th style="width:110px">'+t('apikey.name')+'</th><th>Key</th><th>'+t('apikey.window')+'</th><th>'+t('apikey.ip')+'</th><th>'+t('common.status')+'</th><th style="text-align:right">'+t('common.action')+'</th></tr></thead><tbody><tr><td colspan="6" class="muted" style="text-align:center">'+t('apikey.empty')+'</td></tr></tbody></table>'; renderPager('akPager',1,1,0,()=>{}); return; }
   box.innerHTML='<table class="admin-table"><thead><tr><th style="width:110px">'+t('apikey.name')+'</th><th>Key</th><th>'+t('apikey.window')+'</th><th>'+t('apikey.ip')+'</th><th>'+t('common.status')+'</th><th style="text-align:right">'+t('common.action')+'</th></tr></thead><tbody>'+
     keys.map(k=>'<tr><td style="width:110px;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(k.name||'')+'">'+esc(k.name||'—')+'</td><td><code>'+esc(k.key_prefix)+'…</code></td><td>'+
-      (k.not_before?isoLocal(k.not_before):'—')+' ~ '+(k.expires_at?isoLocal(k.expires_at):'—')+'</td><td>'+esc((JSON.parse(k.allowed_ips||'[]')||[]).join(', ')||'—')+'</td><td>'+(k.enabled?t('users.enabled'):t('users.disabled'))+'</td><td class="col-actions">'+
+      (k.not_before?fmtTimeMin(k.not_before):'—')+' ~ '+(k.expires_at?fmtTimeMin(k.expires_at):'—')+'</td><td>'+esc((JSON.parse(k.allowed_ips||'[]')||[]).join(', ')||'—')+'</td><td>'+(k.enabled?t('users.enabled'):t('users.disabled'))+'</td><td class="col-actions">'+
       '<button class="sec" data-k="'+k.id+'" data-op="edit">'+t('common.edit')+'</button> '+
       '<button class="sec" data-k="'+k.id+'" data-op="rate">'+t('rate.title')+'</button> '+
       '<button class="sec" data-k="'+k.id+'" data-op="toggle">'+(k.enabled?t('users.disable'):t('users.enable'))+'</button> '+
