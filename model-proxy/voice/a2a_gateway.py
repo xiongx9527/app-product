@@ -92,16 +92,25 @@ def _jsonrpc_error(rid: Any, code: int, message: str) -> JSONResponse:
 
 
 def _retry_config() -> tuple[int, float]:
-    """A2A 转发重试配置：复用 MCP 的同名配置键（统一在安全设置页管理）。"""
+    """A2A 转发重试配置：独立键（A2A_RETRY*），与 MCP 重试互不影响。"""
     import openai_voice_server as ovs
     try:
-        if str(ovs.config_value("MCP_RETRY", "on")).strip().lower() == "off":
+        if str(ovs.config_value("A2A_RETRY", "on")).strip().lower() == "off":
             return 0, 0.0
-        times = max(0, min(5, int(ovs.config_value("MCP_RETRY_TIMES", "2") or 2)))
-        backoff = max(0.0, min(5.0, float(ovs.config_value("MCP_RETRY_BACKOFF", "0.5") or 0.5)))
+        times = max(0, min(5, int(ovs.config_value("A2A_RETRY_TIMES", "2") or 2)))
+        backoff = max(0.0, min(5.0, float(ovs.config_value("A2A_RETRY_BACKOFF", "0.5") or 0.5)))
         return times, backoff
     except Exception:
         return 2, 0.5
+
+
+def _a2a_enabled() -> bool:
+    """A2A 总开关：A2A_ENABLED=off 时 /a2a 对外不可用（不影响管理页 CRUD）。"""
+    import openai_voice_server as ovs
+    try:
+        return str(ovs.config_value("A2A_ENABLED", "on")).strip().lower() not in ("off", "0", "false", "no")
+    except Exception:
+        return True
 
 
 def _retryable_status(status: int) -> bool:
@@ -131,12 +140,18 @@ async def _post_with_retry(url: str, body: dict, headers: dict, timeout) -> Any:
     raise last_exc or RuntimeError("upstream error")
 
 
+def _disabled_error() -> JSONResponse:
+    return JSONResponse({"error": "A2A gateway disabled (A2A_ENABLED=off)"}, status_code=503)
+
+
 def build_router() -> APIRouter:
     router = APIRouter()
 
     @router.get("/a2a/agents", dependencies=[])
     def list_agents(request: Request):
         # 鉴权由 security_middleware 统一处理（/a2a 不在开放白名单）
+        if not _a2a_enabled():
+            return {"ok": False, "disabled": True, "agents": []}
         out = []
         for name, a in _load_agents().items():
             out.append({"name": name, "description": a.get("description") or "",
@@ -147,6 +162,8 @@ def build_router() -> APIRouter:
     @router.get("/a2a/{name}/.well-known/agent-card.json")
     @router.get("/a2a/{name}/.well-known/agent.json")
     async def agent_card(name: str, request: Request):
+        if not _a2a_enabled():
+            return _disabled_error()
         agents = _load_agents()
         agent = agents.get(name)
         if not agent:
@@ -158,6 +175,8 @@ def build_router() -> APIRouter:
     @router.post("/a2a/{name}/")
     @router.post("/a2a/{name}/rpc")
     async def jsonrpc_named(name: str, request: Request):
+        if not _a2a_enabled():
+            return _jsonrpc_error(None, -32000, "A2A gateway disabled")
         agents = _load_agents()
         agent = agents.get(name)
         if not agent:
@@ -170,6 +189,8 @@ def build_router() -> APIRouter:
 
     @router.post("/a2a")
     async def jsonrpc_unified(request: Request):
+        if not _a2a_enabled():
+            return _jsonrpc_error(None, -32000, "A2A gateway disabled")
         try:
             body = await request.json()
         except Exception:

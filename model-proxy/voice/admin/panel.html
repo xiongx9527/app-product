@@ -63,9 +63,13 @@
   .size-limits .row { flex-direction:column; align-items:stretch; gap:0; min-width:0; }
   .size-limits .row > label { margin:8px 0 4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .size-limits .row > input[type=number] { width:100%; min-width:0; flex:none; }
-  /* 安全设置「配置分组框」：把一组相关配置项圈起来（如 MCP 调用重试） */
-  .cfg-group { border:1px solid var(--line); border-radius:10px; padding:12px 14px 4px; margin-top:14px; }
-  .cfg-group-title { color:var(--mut); font-size:12px; font-weight:600; letter-spacing:.04em; margin-bottom:6px; }
+  /* 安全设置「配置分组框」：把一组相关配置项圈起来（如 MCP/A2A 重试），默认收缩 */
+  details.cfg-group { border:1px solid var(--line); border-radius:10px; padding:0 14px; margin-top:14px; }
+  details.cfg-group > summary { color:var(--mut); font-size:12px; font-weight:600; letter-spacing:.04em; padding:11px 0; cursor:pointer; list-style:none; user-select:none; }
+  details.cfg-group > summary::-webkit-details-marker { display:none; }
+  details.cfg-group > summary::before { content:'▸'; display:inline-block; margin-right:7px; opacity:.7; }
+  details.cfg-group[open] > summary::before { content:'▾'; }
+  details.cfg-group > .cfg-group-body { padding-bottom:10px; }
   button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:8px 14px; cursor:pointer; font-size:13px; }
   button.sec { background:#2a2f3a; color:var(--fg); }
   a.sec { background:#2a2f3a; color:var(--fg); text-decoration:none; padding:5px 12px; border-radius:8px; font-size:13px; line-height:1.4; }
@@ -999,6 +1003,15 @@ const I18N = {
     "sec.sessionTtl": "会话有效期（天）",
     "sec.sessionTtlHint": "管理后台登录会话的有效期，默认 7 天。修改后对新登录的会话生效；已在线的会话仍按原到期时间。",
     "sec.mcpRetryGroup": "MCP 调用重试",
+    "sec.a2aGroup": "A2A 中转配置",
+    "sec.a2aEnabled": "启用 A2A 中转",
+    "sec.a2aEnabledHint": "关闭后 /a2a 对外接口不可用（返回 503），不影响管理页配置。",
+    "sec.a2aRetry": "A2A 转发错误重试",
+    "sec.a2aRetryHint": "A2A 转发失败时是否自动重试（独立于 MCP 重试配置）。",
+    "sec.a2aRetryTimes": "A2A 重试次数",
+    "sec.a2aRetryTimesHint": "失败后额外重试几次（0=不重试，最多 5 次；默认 2）。",
+    "sec.a2aRetryBackoff": "A2A 重试间隔(秒)",
+    "sec.a2aRetryBackoffHint": "每次重试前的等待基数，线性递增；默认 0.5 秒。",
     "sec.mcpRetry": "MCP 调用错误重试",
     "sec.mcpRetryHint": "MCP 上游与其它工具调用失败时是否自动重试（仅网络错误/429/5xx 重试，4xx 业务错误不重试）。",
     "sec.mcpRetryTimes": "重试次数",
@@ -1658,6 +1671,15 @@ const I18N = {
     "sec.sessionTtl": "Session lifetime (days)",
     "sec.sessionTtlHint": "Lifetime of admin login sessions, 7 days by default. Changes apply to newly created sessions; already-active sessions keep their original expiry.",
     "sec.mcpRetryGroup": "MCP call retry",
+    "sec.a2aGroup": "A2A relay config",
+    "sec.a2aEnabled": "Enable A2A relay",
+    "sec.a2aEnabledHint": "When off, /a2a endpoints return 503; management config is unaffected.",
+    "sec.a2aRetry": "A2A forwarding retry",
+    "sec.a2aRetryHint": "Auto-retry failed A2A forwarding (independent of MCP retry config).",
+    "sec.a2aRetryTimes": "A2A retry times",
+    "sec.a2aRetryTimesHint": "Extra retries after failure (0=none, max 5; default 2).",
+    "sec.a2aRetryBackoff": "A2A retry interval (s)",
+    "sec.a2aRetryBackoffHint": "Base wait before each retry, grows linearly; default 0.5s.",
     "sec.mcpRetry": "MCP call retry on error",
     "sec.mcpRetryHint": "Auto-retry failed MCP upstream / other-tool calls (only network errors / 429 / 5xx; 4xx business errors are not retried).",
     "sec.mcpRetryTimes": "Retry times",
@@ -2324,6 +2346,14 @@ function wireConfig(){
     if(rtEl) patch.MCP_RETRY_TIMES=String(Math.max(0,Math.min(5,Number(rtEl.value)||0)));
     const rbEl=document.getElementById('cfg_MCP_RETRY_BACKOFF');
     if(rbEl) patch.MCP_RETRY_BACKOFF=String(Math.max(0,Math.min(5,Number(rbEl.value)||0)));
+    // A2A 中转配置：总开关 + 独立重试
+    [['A2A_ENABLED','cfg_A2A_ENABLED'],['A2A_RETRY','cfg_A2A_RETRY']].forEach(([k,id])=>{
+      const e=document.getElementById(id); if(e) patch[k]=e.value;
+    });
+    const artEl=document.getElementById('cfg_A2A_RETRY_TIMES');
+    if(artEl) patch.A2A_RETRY_TIMES=String(Math.max(0,Math.min(5,Number(artEl.value)||0)));
+    const arbEl=document.getElementById('cfg_A2A_RETRY_BACKOFF');
+    if(arbEl) patch.A2A_RETRY_BACKOFF=String(Math.max(0,Math.min(5,Number(arbEl.value)||0)));
     // 请求大小限制（0 = 不限）：6 项统一在安全设置里配置
     ['MAX_LLM_TOKENS','MAX_ASR_MB','MAX_TTS_CHARS','MAX_OCR_MB','MAX_EMBED_TOKENS','MAX_RERANK_TOKENS'].forEach(k=>{
       const e=document.getElementById('cfg_'+k); if(e) patch[k]=String(Math.max(0,Number(e.value)||0));
@@ -3481,24 +3511,53 @@ function renderSecTable(){
       <input id="cfg_ADMIN_SESSION_TTL_DAYS" type="number" min="1" max="3650" step="1" value="${Number(cfgOrig['ADMIN_SESSION_TTL_DAYS']||7)}" />
       <span class="hint-warn">${t('sec.sessionTtlHint')}</span>
     </div>
-    <div class="cfg-group">
-      <div class="cfg-group-title">${t('sec.mcpRetryGroup')}</div>
-      <div class="row"><label>${t('sec.mcpRetry')}</label>
-        <select id="cfg_MCP_RETRY">
-          <option value="on"${(cfgOrig['MCP_RETRY']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>
-          <option value="off"${cfgOrig['MCP_RETRY']==='off'?' selected':''}>${t('sec.off')}</option>
-        </select>
-        <span class="hint-warn">${t('sec.mcpRetryHint')}</span>
+    <details class="cfg-group">
+      <summary>${t('sec.mcpRetryGroup')}</summary>
+      <div class="cfg-group-body">
+        <div class="row"><label>${t('sec.mcpRetry')}</label>
+          <select id="cfg_MCP_RETRY">
+            <option value="on"${(cfgOrig['MCP_RETRY']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>
+            <option value="off"${cfgOrig['MCP_RETRY']==='off'?' selected':''}>${t('sec.off')}</option>
+          </select>
+          <span class="hint-warn">${t('sec.mcpRetryHint')}</span>
+        </div>
+        <div class="row"><label>${t('sec.mcpRetryTimes')}</label>
+          <input id="cfg_MCP_RETRY_TIMES" type="number" min="0" max="5" step="1" value="${Number(cfgOrig['MCP_RETRY_TIMES']||2)}" />
+          <span class="hint-warn">${t('sec.mcpRetryTimesHint')}</span>
+        </div>
+        <div class="row"><label>${t('sec.mcpRetryBackoff')}</label>
+          <input id="cfg_MCP_RETRY_BACKOFF" type="number" min="0" max="5" step="0.1" value="${Number(cfgOrig['MCP_RETRY_BACKOFF']||0.5)}" />
+          <span class="hint-warn">${t('sec.mcpRetryBackoffHint')}</span>
+        </div>
       </div>
-      <div class="row"><label>${t('sec.mcpRetryTimes')}</label>
-        <input id="cfg_MCP_RETRY_TIMES" type="number" min="0" max="5" step="1" value="${Number(cfgOrig['MCP_RETRY_TIMES']||2)}" />
-        <span class="hint-warn">${t('sec.mcpRetryTimesHint')}</span>
+    </details>
+    <details class="cfg-group">
+      <summary>${t('sec.a2aGroup')}</summary>
+      <div class="cfg-group-body">
+        <div class="row"><label>${t('sec.a2aEnabled')}</label>
+          <select id="cfg_A2A_ENABLED">
+            <option value="on"${(cfgOrig['A2A_ENABLED']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>
+            <option value="off"${cfgOrig['A2A_ENABLED']==='off'?' selected':''}>${t('sec.off')}</option>
+          </select>
+          <span class="hint-warn">${t('sec.a2aEnabledHint')}</span>
+        </div>
+        <div class="row"><label>${t('sec.a2aRetry')}</label>
+          <select id="cfg_A2A_RETRY">
+            <option value="on"${(cfgOrig['A2A_RETRY']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>
+            <option value="off"${cfgOrig['A2A_RETRY']==='off'?' selected':''}>${t('sec.off')}</option>
+          </select>
+          <span class="hint-warn">${t('sec.a2aRetryHint')}</span>
+        </div>
+        <div class="row"><label>${t('sec.a2aRetryTimes')}</label>
+          <input id="cfg_A2A_RETRY_TIMES" type="number" min="0" max="5" step="1" value="${Number(cfgOrig['A2A_RETRY_TIMES']||2)}" />
+          <span class="hint-warn">${t('sec.a2aRetryTimesHint')}</span>
+        </div>
+        <div class="row"><label>${t('sec.a2aRetryBackoff')}</label>
+          <input id="cfg_A2A_RETRY_BACKOFF" type="number" min="0" max="5" step="0.1" value="${Number(cfgOrig['A2A_RETRY_BACKOFF']||0.5)}" />
+          <span class="hint-warn">${t('sec.a2aRetryBackoffHint')}</span>
+        </div>
       </div>
-      <div class="row"><label>${t('sec.mcpRetryBackoff')}</label>
-        <input id="cfg_MCP_RETRY_BACKOFF" type="number" min="0" max="5" step="0.1" value="${Number(cfgOrig['MCP_RETRY_BACKOFF']||0.5)}" />
-        <span class="hint-warn">${t('sec.mcpRetryBackoffHint')}</span>
-      </div>
-    </div>
+    </details>
     <div class="row"><label>${t(CFG_LABEL['VOICE_IP_ALLOW'])}</label>
       <textarea id="cfg_VOICE_IP_ALLOW" rows="3" style="width:100%;box-sizing:border-box;font-family:monospace" placeholder="${t('sec.ipHint')}">${escapeHtml(ipVal)}</textarea>
     </div>

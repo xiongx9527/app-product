@@ -48,6 +48,10 @@ class A2aGatewayTest(unittest.TestCase):
         self.assertFalse(a2a_gateway._retryable_status(400))
         self.assertFalse(a2a_gateway._retryable_status(200))
 
+    def test_a2a_enabled(self):
+        # 缺省为启用
+        self.assertTrue(a2a_gateway._a2a_enabled())
+
     def test_retry_config(self):
         times, backoff = a2a_gateway._retry_config()
         self.assertGreaterEqual(times, 0)

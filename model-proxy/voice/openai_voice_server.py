@@ -185,6 +185,10 @@ DEFAULTS = {
     "MCP_RETRY": "on",               # MCP 上游/其它工具调用错误重试开关
     "MCP_RETRY_TIMES": "2",          # 额外重试次数（最多调用 3 次）
     "MCP_RETRY_BACKOFF": "0.5",      # 重试间隔基数秒（线性递增）
+    "A2A_ENABLED": "on",             # A2A 中转总开关（off 时 /a2a 对外不可用，不影响管理页）
+    "A2A_RETRY": "on",               # A2A 转发错误重试开关（独立于 MCP）
+    "A2A_RETRY_TIMES": "2",          # A2A 额外重试次数
+    "A2A_RETRY_BACKOFF": "0.5",      # A2A 重试间隔基数秒
 }
 
 # 兼容常见的“关闭 / 开启”写法；LLM_ENABLED 和 VOICE_API_KEY 共用同一套判断。
