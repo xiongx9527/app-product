@@ -679,6 +679,14 @@ def session_destroy(token: str | None) -> None:
     online_store.remove(token)
 
 
+def session_renew(token: str | None, ttl: int | None = None) -> bool:
+    """滑动续期：会话有效时刷新到期时间（服务端 TTL）。"""
+    import online_store
+    if ttl is None:
+        ttl = session_ttl_seconds()
+    return online_store.renew(token, ttl)
+
+
 # ── 管理面板凭据（独立表，不进 config_kv / 远程同步）─────────────────
 def admin_credentials_get() -> dict[str, str] | None:
     """读取单行凭据；未初始化返回 None。"""

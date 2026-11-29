@@ -1197,6 +1197,43 @@ async def admin_write_debounce_middleware(request: Request, call_next):
             _admin_debounce_inflight.discard(key)
 
 
+@app.middleware("http")
+async def admin_session_sliding_middleware(request: Request, call_next):
+    """管理后台滑动续期：每次有效操作都刷新服务端会话 TTL 与浏览器 Cookie。
+
+    会话存 Redis/内存（不落库），登录时定 expires_at；这里在每次 /admin/* 请求
+    校验通过后把到期时间顺延一个有效期，并回写 Cookie，实现「用户一直在操作就
+    不会掉登录」。无效/过期会话不续期，交由鉴权依赖返回 401。
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if not path.startswith("/admin") or response.status_code >= 400:
+        return response
+    token = request.cookies.get(admin_panel.SESSION_COOKIE)
+    if not token:
+        return response
+    # 仅对仍然有效的会话续期（账号被禁用/删除时 valid_session 为 False，不续）
+    try:
+        if not admin_panel.valid_session(token):
+            return response
+        ttl = voice_db.session_ttl_seconds()
+        if voice_db.session_renew(token, ttl):
+            response.set_cookie(
+                admin_panel.SESSION_COOKIE,
+                token,
+                httponly=True,
+                samesite="lax",
+                secure=(request.url.scheme == "https"),
+                max_age=ttl,
+                path="/admin",
+            )
+            response.headers["X-Session-Renewed"] = "1"
+    except Exception:
+        # 续期失败不影响本次请求本身
+        pass
+    return response
+
+
 # OpenAI 风格音色名 -> edge-tts 中文神经音色，方便直接填 openai/alloy 之类的值。
 VOICE_ALIASES = {
     "alloy": "zh-CN-XiaoxiaoNeural",

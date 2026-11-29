@@ -130,6 +130,42 @@ class _OnlineStore:
                 return None
             return dict(rec)
 
+    def renew(self, token: str | None, ttl: int) -> bool:
+        """滑动续期：会话有效时把到期时间刷新为 now+ttl，并重置 Redis TTL。
+
+        返回是否成功续期（会话不存在/已过期返回 False）。created_at 保持不变，
+        仅续 expires_at，保证列表里「登录时间」仍准确。
+        """
+        if not token:
+            return False
+        now = _now()
+        new_exp = now + int(ttl)
+        c = self._get()
+        if c is not None:
+            try:
+                raw = c.hget(_KEY_PREFIX + token, "record")
+                if not raw:
+                    return False
+                rec = json.loads(raw)
+                if rec.get("expires_at", 0) < now:
+                    c.delete(_KEY_PREFIX + token)
+                    c.srem(_INDEX, token)
+                    return False
+                rec["expires_at"] = new_exp
+                pipe = c.pipeline()
+                pipe.hset(_KEY_PREFIX + token, "record", json.dumps(rec))
+                pipe.expire(_KEY_PREFIX + token, max(1, int(ttl)))
+                pipe.execute()
+                return True
+            except Exception:
+                self._drop_redis()
+        with self._lock:
+            rec = self._mem.get(token)
+            if not rec or rec.get("expires_at", 0) < now:
+                return False
+            rec["expires_at"] = new_exp
+            return True
+
     def remove(self, token: str | None) -> None:
         if not token:
             return
@@ -241,6 +277,10 @@ def create(token: str, username: str, created_at: int, expires_at: int) -> None:
 
 def get(token: str | None) -> dict[str, Any] | None:
     return _store.get(token)
+
+
+def renew(token: str | None, ttl: int) -> bool:
+    return _store.renew(token, ttl)
 
 
 def remove(token: str | None) -> None:

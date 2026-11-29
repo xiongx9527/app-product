@@ -44,6 +44,19 @@ class OnlineStoreTest(unittest.TestCase):
         online_store.create("tok-expired001", "admin", now - 100, now - 1)
         self.assertIsNone(online_store.get("tok-expired001"))
 
+    def test_renew_extends_expiry(self):
+        import time as _t
+        now = int(_t.time())
+        online_store.create("tok-renew0001", "admin", now, now + 10)
+        before = online_store.get("tok-renew0001")["expires_at"]
+        # 续 60 秒，到期时间应被抬高
+        self.assertTrue(online_store.renew("tok-renew0001", 60))
+        after = online_store.get("tok-renew0001")["expires_at"]
+        self.assertGreaterEqual(after, before + 45)
+        # 过期会话不续期
+        online_store.create("tok-renewdead", "admin", now - 100, now - 1)
+        self.assertFalse(online_store.renew("tok-renewdead", 60))
+
     def test_list_active_and_is_me_sid(self):
         now = int(time.time())
         online_store.create("tok-11111111aaaa", "admin", now, now + 60)
