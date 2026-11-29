@@ -114,6 +114,7 @@ import voice_db  # 本地管理数据库（SQLite）：配置的真相源 + 事�
 import voice_sync  # 远程数据库同步（Postgres）
 import config_store  # 统一配置接口：本地缓存 + 本地库 + 远程库的门面
 import online_store  # 管理会话：Redis 优先 + 内存降级，不落库（配了 Redis 重启不丢）
+import a2a_gateway  # A2A 中转网关：对外统一入口，JSON-RPC 透传到后端 agent
 import voice_correction_store  # ASR 纠错词表统一存储（SQLite/MySQL/PgSQL + Redis 缓存）
 import upstream_pool  # 上游地址池：多地址 + 账号池，健康探测 + 轮询
 import rate_store  # 限流门面：按 api-key 计数，内存/Redis 由配置决定
@@ -181,6 +182,9 @@ DEFAULTS = {
     "RATE_LIMIT_ENABLED": "off",     # 限流总开关（紧急逃生）；开时再看每个 key 的开关
     "RATE_LIMIT_BACKEND": "auto",    # auto | memory | redis；auto=配了 REDIS_URL 用 Redis
     "LLM_ENABLED": "auto",
+    "MCP_RETRY": "on",               # MCP 上游/其它工具调用错误重试开关
+    "MCP_RETRY_TIMES": "2",          # 额外重试次数（最多调用 3 次）
+    "MCP_RETRY_BACKOFF": "0.5",      # 重试间隔基数秒（线性递增）
 }
 
 # 兼容常见的“关闭 / 开启”写法；LLM_ENABLED 和 VOICE_API_KEY 共用同一套判断。
@@ -5025,13 +5029,21 @@ def main(argv=None) -> None:
         tts_upstream_test=tts_upstream_test,
     )
 
+    # A2A 中转网关：挂到主 app 普通路由，继承 security_middleware 的 API-Key/IP/限流鉴权。
+    app.include_router(a2a_gateway.build_router())
+    _startup_log(
+        f"[local-ai] Agent 管理: 已挂载 /a2a（虚拟路径 /a2a/{{name}}/ + 统一 endpoint /a2a，"
+        f"{len(voice_db.a2a_agents_list())} 个后端 agent）",
+        flush=True,
+    )
+
     # 非对外 API 的内部/运维端点从 Swagger/OpenAPI 文档隐藏，只保留真正的语音/LLM 接口：
     # /admin/* 是管理面板页面与配置接口，/ 是根信息页，/health 是健康检查；隐藏只影响文档展示，
     # 不影响实际路由可用性。WS 接口（/voice/ws/inference）OpenAPI 本就不描述，无需处理。
     _HIDE_PATH_EXACT = {"/", "/health"}
     for _r in app.routes:
         _p = getattr(_r, "path", "")
-        if _p.startswith("/admin") or _p in _HIDE_PATH_EXACT:
+        if _p.startswith(("/admin", "/a2a")) or _p in _HIDE_PATH_EXACT:
             _r.include_in_schema = False
 
     _startup_log(

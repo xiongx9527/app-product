@@ -63,6 +63,9 @@
   .size-limits .row { flex-direction:column; align-items:stretch; gap:0; min-width:0; }
   .size-limits .row > label { margin:8px 0 4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .size-limits .row > input[type=number] { width:100%; min-width:0; flex:none; }
+  /* 安全设置「配置分组框」：把一组相关配置项圈起来（如 MCP 调用重试） */
+  .cfg-group { border:1px solid var(--line); border-radius:10px; padding:12px 14px 4px; margin-top:14px; }
+  .cfg-group-title { color:var(--mut); font-size:12px; font-weight:600; letter-spacing:.04em; margin-bottom:6px; }
   button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:8px 14px; cursor:pointer; font-size:13px; }
   button.sec { background:#2a2f3a; color:var(--fg); }
   a.sec { background:#2a2f3a; color:var(--fg); text-decoration:none; padding:5px 12px; border-radius:8px; font-size:13px; line-height:1.4; }
@@ -790,6 +793,26 @@ const I18N = {
     "roles.correction": "ASR 纠错词表（管理/审核）",
     "roles.service": "服务控制（启停/重启/数据库同步）",
     "nav.mcp": "MCP管理",
+    "nav.a2a": "Agent管理",
+    "a2a.intro": "Agent 管理：统一管理后端 A2A 智能体，对外经 /a2a/{名称}/ 或 /a2a 调用，需 API-Key。",
+    "a2a.add": "新增 Agent",
+    "a2a.name": "名称",
+    "a2a.nameHint": "作虚拟路径段，只允许字母/数字/-/_，如 my-agent。",
+    "a2a.baseUrl": "上游地址",
+    "a2a.baseUrlHint": "指向后端 A2A 端点，如 Dify 的 http://127.0.0.1:8010/e/{endpoint_id}/a2a。",
+    "a2a.description": "描述",
+    "a2a.headers": "请求头(JSON)",
+    "a2a.headersHint": "调用上游时附加的鉴权头，如 {\"Authorization\":\"Bearer xxx\"}；保存后脱敏显示。",
+    "a2a.capabilities": "能力声明(JSON)",
+    "a2a.autoCaps": "自动获取",
+    "a2a.autoCapsOk": "已自动填入上游发现的能力，请核对后保存。",
+    "a2a.capabilitiesHint": "A2A Agent Card 的能力描述。上游发现成功时以真实卡片为准；发现失败时用此声明+描述合成兜底卡片。一般留 {} 即可。字段：version（版本）、capabilities.streaming（是否支持 SSE 流式）、stateTransitionHistory、pushNotifications、skills（技能列表 id/name/description/tags）。例：{\"version\":\"1.0.0\",\"capabilities\":{\"streaming\":false},\"skills\":[{\"id\":\"translate\",\"name\":\"翻译\",\"description\":\"中英互译\",\"tags\":[]}]}",
+    "a2a.timeout": "超时(秒)",
+    "a2a.health": "连通",
+    "a2a.endpointHint": "对外调用：GET /a2a/{名称}/.well-known/agent-card.json，POST /a2a/{名称}/",
+    "a2a.empty": "暂无 Agent",
+    "a2a.testOk": "连通正常",
+    "a2a.testFail": "连通失败",
     "mcp.servers": "上游 MCP 服务",
     "mcp.add": "新增网关",
     "mcp.addTool": "新增工具",
@@ -975,6 +998,13 @@ const I18N = {
     "sec.logDetailHint": "开启后在日志里打印每次请求的方法/路径/请求头/query/body（敏感字段打码、超长截断、大于 64KB 的正文仅记大小），方便排障；关闭可显著降低日志量。",
     "sec.sessionTtl": "会话有效期（天）",
     "sec.sessionTtlHint": "管理后台登录会话的有效期，默认 7 天。修改后对新登录的会话生效；已在线的会话仍按原到期时间。",
+    "sec.mcpRetryGroup": "MCP 调用重试",
+    "sec.mcpRetry": "MCP 调用错误重试",
+    "sec.mcpRetryHint": "MCP 上游与其它工具调用失败时是否自动重试（仅网络错误/429/5xx 重试，4xx 业务错误不重试）。",
+    "sec.mcpRetryTimes": "重试次数",
+    "sec.mcpRetryTimesHint": "失败后额外重试几次（0=不重试，最多 5 次；默认 2，即最多调用 3 次）。",
+    "sec.mcpRetryBackoff": "重试间隔(秒)",
+    "sec.mcpRetryBackoffHint": "每次重试前的等待基数，按次数线性递增（第 N 次等 N×基数秒）；0=不等待。默认 0.5 秒。",
     "sec.dayUnit": " 天",
     "sec.onlineUsers": "在线用户",
     "sec.onlineHint": "当前处于登录状态的管理会话（未过期）。",
@@ -1421,6 +1451,26 @@ const I18N = {
     "roles.correction": "ASR correction wordlist (manage/review)",
     "roles.service": "Service control (start/stop/restart/db sync)",
     "nav.mcp": "MCP Management",
+    "nav.a2a": "Agent Management",
+    "a2a.intro": "Agent management: manage backend A2A agents, call via /a2a/{name}/ or /a2a, API-Key required.",
+    "a2a.add": "Add Agent",
+    "a2a.name": "Name",
+    "a2a.nameHint": "Used as URL path segment, letters/digits/-/_ only, e.g. my-agent.",
+    "a2a.baseUrl": "Upstream URL",
+    "a2a.baseUrlHint": "Backend A2A endpoint, e.g. Dify http://127.0.0.1:8010/e/{endpoint_id}/a2a.",
+    "a2a.description": "Description",
+    "a2a.headers": "Headers (JSON)",
+    "a2a.headersHint": "Auth headers added to upstream calls, e.g. {\"Authorization\":\"Bearer xxx\"}; masked after save.",
+    "a2a.capabilities": "Capabilities (JSON)",
+    "a2a.autoCaps": "Auto-fetch",
+    "a2a.autoCapsOk": "Discovered capabilities filled in. Please review before saving.",
+    "a2a.capabilitiesHint": "A2A Agent Card capabilities. Used as fallback (with description) when upstream discovery fails; real card wins otherwise. Leave {} normally. Fields: version, capabilities.streaming, stateTransitionHistory, pushNotifications, skills (id/name/description/tags).",
+    "a2a.timeout": "Timeout (s)",
+    "a2a.health": "Health",
+    "a2a.endpointHint": "Call: GET /a2a/{name}/.well-known/agent-card.json, POST /a2a/{name}/",
+    "a2a.empty": "No agents yet",
+    "a2a.testOk": "Connected",
+    "a2a.testFail": "Connection failed",
     "mcp.servers": "Upstream MCP servers",
     "mcp.add": "Add gateway",
     "mcp.addTool": "Add tool",
@@ -1607,6 +1657,13 @@ const I18N = {
     "sec.logDetailHint": "When on, logs each request's method/path/headers/query/body (sensitive fields masked, long values truncated, bodies over 64KB record size only) for easier troubleshooting. Turn off to cut log volume.",
     "sec.sessionTtl": "Session lifetime (days)",
     "sec.sessionTtlHint": "Lifetime of admin login sessions, 7 days by default. Changes apply to newly created sessions; already-active sessions keep their original expiry.",
+    "sec.mcpRetryGroup": "MCP call retry",
+    "sec.mcpRetry": "MCP call retry on error",
+    "sec.mcpRetryHint": "Auto-retry failed MCP upstream / other-tool calls (only network errors / 429 / 5xx; 4xx business errors are not retried).",
+    "sec.mcpRetryTimes": "Retry times",
+    "sec.mcpRetryTimesHint": "Extra retries after a failure (0=none, max 5; default 2 = up to 3 attempts).",
+    "sec.mcpRetryBackoff": "Retry interval (s)",
+    "sec.mcpRetryBackoffHint": "Base wait before each retry, grows linearly (Nth retry waits N×base seconds); 0=no wait. Default 0.5s.",
     "sec.dayUnit": " days",
     "sec.onlineUsers": "Online users",
     "sec.onlineHint": "Currently logged-in admin sessions (not expired).",
@@ -2261,6 +2318,12 @@ function wireConfig(){
     const logdEl=document.getElementById('cfg_LOG_REQUEST_DETAIL'); if(logdEl) patch.LOG_REQUEST_DETAIL=logdEl.value;
     const ttlEl=document.getElementById('cfg_ADMIN_SESSION_TTL_DAYS');
     if(ttlEl) patch.ADMIN_SESSION_TTL_DAYS=String(Math.max(1,Math.min(3650,Number(ttlEl.value)||7)));
+    // MCP 上游/其它工具错误重试配置
+    const retryEl=document.getElementById('cfg_MCP_RETRY'); if(retryEl) patch.MCP_RETRY=retryEl.value;
+    const rtEl=document.getElementById('cfg_MCP_RETRY_TIMES');
+    if(rtEl) patch.MCP_RETRY_TIMES=String(Math.max(0,Math.min(5,Number(rtEl.value)||0)));
+    const rbEl=document.getElementById('cfg_MCP_RETRY_BACKOFF');
+    if(rbEl) patch.MCP_RETRY_BACKOFF=String(Math.max(0,Math.min(5,Number(rbEl.value)||0)));
     // 请求大小限制（0 = 不限）：6 项统一在安全设置里配置
     ['MAX_LLM_TOKENS','MAX_ASR_MB','MAX_TTS_CHARS','MAX_OCR_MB','MAX_EMBED_TOKENS','MAX_RERANK_TOKENS'].forEach(k=>{
       const e=document.getElementById('cfg_'+k); if(e) patch[k]=String(Math.max(0,Number(e.value)||0));
@@ -3418,6 +3481,24 @@ function renderSecTable(){
       <input id="cfg_ADMIN_SESSION_TTL_DAYS" type="number" min="1" max="3650" step="1" value="${Number(cfgOrig['ADMIN_SESSION_TTL_DAYS']||7)}" />
       <span class="hint-warn">${t('sec.sessionTtlHint')}</span>
     </div>
+    <div class="cfg-group">
+      <div class="cfg-group-title">${t('sec.mcpRetryGroup')}</div>
+      <div class="row"><label>${t('sec.mcpRetry')}</label>
+        <select id="cfg_MCP_RETRY">
+          <option value="on"${(cfgOrig['MCP_RETRY']||'on')==='on'?' selected':''}>${t('sec.on')}（${t('sec.default')}）</option>
+          <option value="off"${cfgOrig['MCP_RETRY']==='off'?' selected':''}>${t('sec.off')}</option>
+        </select>
+        <span class="hint-warn">${t('sec.mcpRetryHint')}</span>
+      </div>
+      <div class="row"><label>${t('sec.mcpRetryTimes')}</label>
+        <input id="cfg_MCP_RETRY_TIMES" type="number" min="0" max="5" step="1" value="${Number(cfgOrig['MCP_RETRY_TIMES']||2)}" />
+        <span class="hint-warn">${t('sec.mcpRetryTimesHint')}</span>
+      </div>
+      <div class="row"><label>${t('sec.mcpRetryBackoff')}</label>
+        <input id="cfg_MCP_RETRY_BACKOFF" type="number" min="0" max="5" step="0.1" value="${Number(cfgOrig['MCP_RETRY_BACKOFF']||0.5)}" />
+        <span class="hint-warn">${t('sec.mcpRetryBackoffHint')}</span>
+      </div>
+    </div>
     <div class="row"><label>${t(CFG_LABEL['VOICE_IP_ALLOW'])}</label>
       <textarea id="cfg_VOICE_IP_ALLOW" rows="3" style="width:100%;box-sizing:border-box;font-family:monospace" placeholder="${t('sec.ipHint')}">${escapeHtml(ipVal)}</textarea>
     </div>
@@ -3769,6 +3850,7 @@ async function renderDashboard(){
     {id:'access',   label:t('nav.access'),   icon:'⊞', roles:'admin'},
     {id:'security', label:t('nav.security'), icon:'⛨', roles:'admin'},
     {id:'mcp',      label:t('nav.mcp'),      icon:'⌘', roles:'admin'},
+    {id:'a2a',      label:t('nav.a2a'),      icon:'⇄', roles:'admin'},
     {id:'skill',    label:t('nav.skill'),    icon:'✦', roles:'admin'},
     {id:'test',     label:t('nav.test'),     icon:'◎', roles:'operator,admin'},
     {id:'roles',    label:t('nav.roles'),    icon:'◈', roles:''},
@@ -3815,6 +3897,12 @@ async function renderDashboard(){
         <div id="mcp-tools" class="as-pane" hidden><div class="card"><div id="mcpToolsBody"></div></div></div>
         <div id="mcp-other" class="as-pane" hidden><div class="card"><div id="mcpOtherBody"></div></div></div>
       </section>
+      <section class="page" data-page="a2a" hidden>
+        <div class="card">
+          <div class="hint" style="margin-bottom:10px">${t('a2a.intro')}</div>
+          <div id="a2aBody"></div>
+        </div>
+      </section>
       <section class="page" data-page="skill" hidden><div class="card"><h2>${t('nav.skill')}</h2><div id="skillBody"></div></div></section>
       <section class="page" data-page="test" hidden></section>
       <section class="page" data-page="logs" hidden></section>
@@ -3849,6 +3937,7 @@ async function renderDashboard(){
     try{ localStorage.setItem('admin_page', id); }catch(e){}
     layout.querySelector('#sidebar').classList.remove('open');
     if(id==='mcp') loadMcpPage();
+    if(id==='a2a') loadA2aPage();
     if(id==='skill') loadSkillPage();
     if(id==='roles') renderRolesPage();
     if(id==='audit') renderAuditPage();
@@ -5091,6 +5180,125 @@ function renderPager(containerId, page, totalPages, total, onNav){
 
 let apiKeyPage = 1;
 let mcpToolPage = 1;
+let a2aPage = 1;   // A2A 中转配置页
+
+// A2A 中转：后端 agent 注册表 CRUD + 连通测试
+async function loadA2aPage(page){
+  if(page) a2aPage=page;
+  const box=document.getElementById('a2aBody'); if(!box) return;
+  box.innerHTML='<div class="hint">'+t('common.loadingX')+'</div>';
+  try{
+    const r=await api('/admin/api/a2a/agents');
+    const agents=(r.ok?await r.json():{agents:[]}).agents||[];
+    const pages=Math.max(1, Math.ceil(agents.length/PAGE_SIZE));
+    if(a2aPage>pages) a2aPage=pages;
+    const slice=agents.slice((a2aPage-1)*PAGE_SIZE, a2aPage*PAGE_SIZE);
+    let h='<div class="row" style="margin-bottom:10px"><button id="a2aAdd">'+t('a2a.add')+'</button>'
+      +'<span class="hint">'+t('a2a.endpointHint')+'</span></div>';
+    h+='<table class="admin-table" style="width:100%"><thead><tr>'
+      +'<th style="width:100px">'+t('a2a.name')+'</th>'
+      +'<th>'+t('a2a.baseUrl')+'</th>'
+      +'<th style="width:70px">'+t('common.status')+'</th>'
+      +'<th style="width:120px;text-align:right">'+t('common.action')+'</th></tr></thead><tbody>';
+    slice.forEach(a=>{
+      const sw='<label class="chk"><input type="checkbox" class="a2a-enable-cb" data-id="'+a.id+'" '+(a.enabled?'checked':'')+' /> '+(a.enabled?t('common.enabled'):t('common.disabled'))+'</label>';
+      h+='<tr><td style="min-width:0;word-break:break-all"><code>'+esc(a.name)+'</code></td>'
+        +'<td style="min-width:0;word-break:break-all">'+esc(a.base_url)+'</td>'
+        +'<td>'+sw+'</td>'
+        +'<td class="col-actions"><button class="mini" data-a2aedit="'+a.id+'">'+t('common.edit')+'</button> '
+        +'<button class="mini danger" data-a2adel="'+a.id+'">'+t('common.delete')+'</button></td></tr>';
+    });
+    if(!slice.length) h+='<tr><td colspan="4" class="muted" style="text-align:center">'+t('a2a.empty')+'</td></tr>';
+    h+='</tbody></table><div class="row" id="a2aPager" style="align-items:center;margin-top:10px"></div>';
+    box.innerHTML=h;
+    renderPager('a2aPager', a2aPage, pages, agents.length, p=>loadA2aPage(p));
+    document.getElementById('a2aAdd').onclick=()=>showA2aModal();
+    box.querySelectorAll('[data-a2aedit]').forEach(b=> b.onclick=()=>{
+      const a=agents.find(x=>x.id===+b.dataset.a2aedit); if(a) showA2aModal(a);
+    });
+    box.querySelectorAll('.a2a-enable-cb').forEach(cb=> cb.onchange=async ()=>{
+      const r=await api('/admin/api/a2a/agents/'+cb.dataset.id,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:cb.checked?1:0})});
+      if(!r.ok){ cb.checked=!cb.checked; alert(t('common.failPrefix')+r.status); return; }
+      loadA2aPage();
+    });
+    box.querySelectorAll('[data-a2adel]').forEach(b=> b.onclick=async ()=>{
+      if(!confirm(t('common.confirmDelete')||'Delete?')) return;
+      const r=await api('/admin/api/a2a/agents/'+b.dataset.a2adel,{method:'DELETE'});
+      if(!r.ok){ alert(t('common.failPrefix')+r.status); return; }
+      loadA2aPage();
+    });
+  }catch(e){ box.innerHTML='<div class="err">'+t('common.errorPrefix')+e.message+'</div>'; }
+}
+
+function showA2aModal(agent){
+  agent=agent||null;
+  const body=
+    '<label>'+t('a2a.name')+'</label><input id="a2aFName" type="text" value="'+esc(agent?agent.name:'')+'" placeholder="my-agent" />'
+    +'<span class="hint">'+t('a2a.nameHint')+'</span>'
+    +'<label>'+t('a2a.baseUrl')+'</label><input id="a2aFUrl" type="text" value="'+esc(agent?agent.base_url:'')+'" placeholder="http://127.0.0.1:8010/e/{endpoint_id}/a2a" />'
+    +'<span class="hint">'+t('a2a.baseUrlHint')+'</span>'
+    +'<label>'+t('a2a.description')+'</label><textarea id="a2aFDesc" rows="3">'+esc(agent?agent.description:'')+'</textarea>'
+    +'<label>'+t('a2a.headers')+'</label><textarea id="a2aFHeaders" rows="3">'+esc(agent?agent.headers_json:'{}')+'</textarea>'
+    +'<span class="hint">'+t('a2a.headersHint')+'</span>'
+    +'<label>'+t('a2a.capabilities')+' <button type="button" class="sec" id="a2aAutoCaps" style="padding:2px 8px;font-size:11px;margin-left:8px">'+t('a2a.autoCaps')+'</button></label>'
+    +'<textarea id="a2aFCaps" rows="12" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px" placeholder=\'{"version":"1.0.0","capabilities":{"streaming":false},"skills":[]}\'>'+esc(agent?agent.capabilities_json:'{}')+'</textarea>'
+    +'<span class="hint" id="a2aAutoCapsOut">'+t('a2a.capabilitiesHint')+'</span>'
+    +'<label>'+t('a2a.timeout')+'</label><input id="a2aFTimeout" type="number" min="1" value="'+(agent?(agent.timeout_sec||30):30)+'" />'
+    +'<div class="row" style="margin-top:10px"><button type="button" class="sec" id="a2aFormTest">'+t('mcp.test')+'</button>'
+      +'<span class="hint" id="a2aFormTestOut"></span></div>';
+  showModal(agent?t('common.edit'):t('a2a.add'), body, async(m)=>{
+    const name=m.querySelector('#a2aFName').value.trim();
+    const url=m.querySelector('#a2aFUrl').value.trim().replace(/\/+$/,'');
+    let headers=m.querySelector('#a2aFHeaders').value.trim()||'{}';
+    let caps=m.querySelector('#a2aFCaps').value.trim()||'{}';
+    if(!name||!url){ alert(t('a2a.name')+' / '+t('a2a.baseUrl')); return false; }
+    try{ JSON.parse(headers); }catch(e){ alert(t('a2a.headers')+' JSON'); return false; }
+    try{ JSON.parse(caps); }catch(e){ alert(t('a2a.capabilities')+' JSON'); return false; }
+    const payload={name,base_url:url,description:m.querySelector('#a2aFDesc').value.trim(),
+      headers_json:headers,capabilities_json:caps,timeout_sec:Number(m.querySelector('#a2aFTimeout').value)||30};
+    const path=agent?('/admin/api/a2a/agents/'+agent.id):'/admin/api/a2a/agents';
+    const r=await api(path,{method:agent?'PATCH':'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});
+    if(!r.ok){ alert(t('common.failPrefix')+(await r.text())); return false; }
+    loadA2aPage(); return true;
+  }, t('common.save'));
+  // 表单内测试：用填写中的地址/请求头直接探测，不落库
+  const m=document.getElementById('genericModal');
+  const testBtn=m.querySelector('#a2aFormTest');
+  if(testBtn) testBtn.onclick=async ()=>{
+    const out=m.querySelector('#a2aFormTestOut'); out.textContent=t('common.loadingX');
+    const base=m.querySelector('#a2aFUrl').value.trim().replace(/\/+$/,'');
+    const headers=m.querySelector('#a2aFHeaders').value.trim()||'{}';
+    const timeout=Number(m.querySelector('#a2aFTimeout').value)||30;
+    if(!base){ out.textContent=t('a2a.baseUrl'); return; }
+    try{ JSON.parse(headers); }catch(e){ out.textContent=t('a2a.headers')+' JSON'; return; }
+    const r=await api('/admin/api/a2a/test-one',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({base_url:base,headers_json:headers,timeout_sec:timeout})});
+    const d=r.ok?await r.json():{};
+    if(d.ok){ const c=d.card||{}; out.innerHTML='<span class="badge b-ok">'+esc(t('a2a.testOk'))+'</span> '
+      +esc(c.name||'')+' · '+(c.skills?c.skills.length+' skills':'')+' · '+esc(d.path||''); }
+    else out.innerHTML='<span class="badge b-err">'+esc(t('a2a.testFail'))+'</span> '+esc(d.error||'');
+  };
+  // 自动获取能力：探测上游 Agent Card，把 version/capabilities/skills 填进能力声明框
+  const autoBtn=m.querySelector('#a2aAutoCaps');
+  if(autoBtn) autoBtn.onclick=async ()=>{
+    const out=m.querySelector('#a2aAutoCapsOut');
+    const base=m.querySelector('#a2aFUrl').value.trim().replace(/\/+$/,'');
+    const headers=m.querySelector('#a2aFHeaders').value.trim()||'{}';
+    const timeout=Number(m.querySelector('#a2aFTimeout').value)||30;
+    if(!base){ out.textContent=t('a2a.baseUrl'); return; }
+    try{ JSON.parse(headers); }catch(e){ out.textContent=t('a2a.headers')+' JSON'; return; }
+    out.textContent=t('common.loadingX');
+    const r=await api('/admin/api/a2a/test-one',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({base_url:base,headers_json:headers,timeout_sec:timeout})});
+    const d=r.ok?await r.json():{};
+    if(!d.ok){ out.textContent=t('a2a.testFail')+': '+(d.error||''); return; }
+    const c=d.card||{};
+    const caps={ version:c.version||'1.0.0', capabilities:c.capabilities||{}, skills:c.skills||[] };
+    m.querySelector('#a2aFCaps').value=JSON.stringify(caps,null,2);
+    out.textContent=t('a2a.autoCapsOk');
+  };
+}
+
 let mcpGatewayPage = 1;   // MCP 网关配置页
 let mcpOtherPage = 1;     // MCP 其他 HTTP 工具页
 let mcpToolExpanded = new Set();  // 工具页展开参数行的 qualified_name（仿热词管理）

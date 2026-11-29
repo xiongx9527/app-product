@@ -41,6 +41,41 @@ _PARAM_DESC_FALLBACK: dict[str, str] = {
 }
 
 
+def _retry_config() -> tuple[int, float]:
+    """读取 MCP 调用重试配置：返回 (重试次数, 退避秒)。
+
+    MCP_RETRY=off 时次数为 0（关闭）；MCP_RETRY_TIMES 默认 2（共最多 3 次尝试）；
+    MCP_RETRY_BACKOFF 默认 0.5s，按 attempt 线性递增退避。
+    """
+    try:
+        import openai_voice_server as ovs
+        if str(ovs.config_value("MCP_RETRY", "on")).strip().lower() == "off":
+            return 0, 0.0
+        try:
+            times = max(0, min(5, int(ovs.config_value("MCP_RETRY_TIMES", "2") or 2)))
+        except (TypeError, ValueError):
+            times = 2
+        try:
+            backoff = max(0.0, min(5.0, float(ovs.config_value("MCP_RETRY_BACKOFF", "0.5") or 0.5)))
+        except (TypeError, ValueError):
+            backoff = 0.5
+        return times, backoff
+    except Exception:
+        return 2, 0.5
+
+
+def _is_retryable(status: int | None) -> bool:
+    """是否可重试：网络错误(status=None) / 429 / 5xx 服务端错误；4xx 业务错误不重试。"""
+    if status is None:
+        return True
+    return status == 429 or 500 <= status < 600
+
+
+async def _sleep_backoff(attempt: int, base: float) -> None:
+    if base > 0:
+        await asyncio.sleep(base * (attempt + 1))
+
+
 def _fill_schema_desc(schema: dict[str, Any], tool_name: str) -> dict[str, Any]:
     """给 schema 的 properties 补 description（面板覆盖 > 内置字典 > 原值），
     让对外 MCP tools/list 的参数说明不为空。"""
@@ -288,33 +323,49 @@ async def _call_http_tool(tool: dict[str, Any], arguments: dict[str, Any]) -> st
         else:
             body[k] = v
     timeout = int(tool.get("timeout_sec") or 30)
-    try:
-        # 保留 URL 自带的 query（如高德 key），再合并工具参数；httpx 的 params= 会覆盖原有 query。
-        final_url = httpx.URL(url).copy_merge_params(query) if query else httpx.URL(url)
-        async with httpx.AsyncClient(timeout=timeout) as cli:
-            async with cli.stream(method, final_url, headers=hdrs,
-                                  json=body if body else None) as r:
-                ctype = (r.headers.get("content-type") or "").lower()
-                if "text/event-stream" in ctype or "application/x-ndjson" in ctype:
-                    # SSE / NDJSON：逐行解析 data: 事件，提取正文汇总。
-                    parts: list[str] = []
-                    async for line in r.aiter_lines():
-                        line = line.strip()
-                        if line.startswith("data:"):
-                            text = _extract_sse_text(line[5:])
-                        elif "application/x-ndjson" in ctype and line:
-                            text = _extract_sse_text(line)
-                        else:
+    retries, backoff = _retry_config()
+    # 保留 URL 自带的 query（如高德 key），再合并工具参数；httpx 的 params= 会覆盖原有 query。
+    final_url = httpx.URL(url).copy_merge_params(query) if query else httpx.URL(url)
+    last_err = ""
+    for attempt in range(retries + 1):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as cli:
+                async with cli.stream(method, final_url, headers=hdrs,
+                                      json=body if body else None) as r:
+                    status = r.status_code
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if "text/event-stream" in ctype or "application/x-ndjson" in ctype:
+                        parts: list[str] = []
+                        async for line in r.aiter_lines():
+                            line = line.strip()
+                            if line.startswith("data:"):
+                                text = _extract_sse_text(line[5:])
+                            elif "application/x-ndjson" in ctype and line:
+                                text = _extract_sse_text(line)
+                            else:
+                                continue
+                            if text:
+                                parts.append(text)
+                        result = "".join(parts) if parts else "(SSE 响应无正文)"
+                        out = f"HTTP {status} (SSE)\n{result[:4000]}"
+                        if _is_retryable(status) and attempt < retries:
+                            last_err = out
+                            await _sleep_backoff(attempt, backoff)
                             continue
-                        if text:
-                            parts.append(text)
-                    result = "".join(parts) if parts else "(SSE 响应无正文)"
-                    return f"HTTP {r.status_code} (SSE)\n{result[:4000]}"
-                # 普通响应：保持原行为。
-                raw = await r.aread()
-                return f"HTTP {r.status_code}\n{raw.decode('utf-8', 'replace')[:4000]}"
-    except Exception as exc:
-        return f"[mcp-gateway] http tool failed: {exc}"
+                        return out
+                    raw = await r.aread()
+                    out = f"HTTP {status}\n{raw.decode('utf-8', 'replace')[:4000]}"
+                    if _is_retryable(status) and attempt < retries:
+                        last_err = out
+                        await _sleep_backoff(attempt, backoff)
+                        continue
+                    return out
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < retries:
+                await _sleep_backoff(attempt, backoff)
+                continue
+    return f"[mcp-gateway] http tool failed: {last_err}"
 
 
 async def _call_upstream(qualified_name: str, arguments: dict[str, Any]) -> Any:
@@ -331,21 +382,29 @@ async def _call_upstream(qualified_name: str, arguments: dict[str, Any]) -> Any:
     server = voice_db.mcp_server_get(meta["server_id"])
     if not server or not server.get("enabled"):
         return f"[mcp-gateway] upstream unavailable: {meta['server_id']}"
-    try:
-        async with await _make_client(server) as client:
-            result = await client.call_tool(meta["name"], arguments or {}, raise_on_error=False)
-        # CallToolResult -> 便于阅读的字符串（保留结构化 content）
-        texts = []
-        for block in getattr(result, "content", []) or []:
-            t = getattr(block, "text", None)
-            if t is not None:
-                texts.append(t)
-            else:
-                texts.append(str(block))
-        return "\n".join(texts) if texts else str(result)
-    except Exception as exc:
-        voice_db.mcp_server_health(meta["server_id"], False, str(exc)[:500])
-        return f"[mcp-gateway] upstream call failed: {exc}"
+    retries, backoff = _retry_config()
+    last_err = ""
+    for attempt in range(retries + 1):
+        try:
+            async with await _make_client(server) as client:
+                result = await client.call_tool(meta["name"], arguments or {}, raise_on_error=False)
+            # CallToolResult -> 便于阅读的字符串（保留结构化 content）
+            texts = []
+            for block in getattr(result, "content", []) or []:
+                t = getattr(block, "text", None)
+                if t is not None:
+                    texts.append(t)
+                else:
+                    texts.append(str(block))
+            voice_db.mcp_server_health(meta["server_id"], True)
+            return "\n".join(texts) if texts else str(result)
+        except Exception as exc:
+            last_err = str(exc)
+            voice_db.mcp_server_health(meta["server_id"], False, last_err[:500])
+            if attempt < retries:
+                await _sleep_backoff(attempt, backoff)
+                continue
+    return f"[mcp-gateway] upstream call failed: {last_err}"
 
 
 async def refresh() -> dict[str, Any]:

@@ -974,7 +974,7 @@ def register_admin_routes(
     _STT_UPSTREAM_TEST = stt_upstream_test
     _TTS_UPSTREAM_TEST = tts_upstream_test
 
-    from admin import routes_config, routes_mcp, routes_ops, routes_skill, routes_users
+    from admin import routes_a2a, routes_config, routes_mcp, routes_ops, routes_skill, routes_users
 
     @app.middleware("http")
     async def admin_security_headers(request: Request, call_next):
@@ -1098,4 +1098,5 @@ def register_admin_routes(
         tts_upstream_test=tts_upstream_test,
     ))
     app.include_router(routes_mcp.build_router())
+    app.include_router(routes_a2a.build_router())
     app.include_router(routes_skill.build_router())

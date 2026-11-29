@@ -106,7 +106,7 @@ def session_ttl_seconds() -> int:
     return days * 86400
 
 # 当前 schema 版本；新增表 / 列时 +1，并在 SCHEMA_CHANGES 里登记这次变更。
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 
 # MCP 工具来源类型枚举（存库用稳定英文值，显示层再做 i18n 翻译）
 SOURCE_GATEWAY = "gateway"      # mcp网关发现的工具
@@ -181,6 +181,8 @@ SCHEMA_CHANGES: dict[int, tuple[str, list[str]]] = {
         "存量中文值转为英文枚举",
         ["sql:UPDATE mcp_discovered_tools SET source_type='gateway' WHERE source_type IN ('mcp网关','mcp-gateway','gateway')",
          "sql:UPDATE mcp_discovered_tools SET source_type='http_tool' WHERE source_type IN ('其它工具','其他工具','http_tool')"]),
+    29: ("新增 a2a_agents 表：A2A 中转网关的后端 agent 注册表（name 唯一 + base_url + 脱敏 headers + "
+        "能力声明 + 健康状态），对外经 /a2a/{name}/ 与 /a2a 转发", []),
 }
 
 def ensure_schema() -> None:
@@ -324,6 +326,23 @@ def ensure_schema() -> None:
             last_seen    INTEGER,
             created_at   INTEGER NOT NULL,
             updated_at   INTEGER NOT NULL
+        );
+        -- A2A 中转后端 agent（v29）：name 作虚拟路径段，base_url 指向上游 A2A 端点，
+        -- headers_json 脱敏存后端鉴权头，capabilities_json 存能力/技能声明（发现失败时兜底）。
+        CREATE TABLE IF NOT EXISTS a2a_agents (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            name              TEXT NOT NULL UNIQUE,
+            base_url          TEXT NOT NULL,
+            description       TEXT NOT NULL DEFAULT '',
+            capabilities_json TEXT NOT NULL DEFAULT '{}',
+            enabled           INTEGER NOT NULL DEFAULT 1,
+            headers_json      TEXT NOT NULL DEFAULT '{}',
+            timeout_sec       INTEGER NOT NULL DEFAULT 30,
+            last_ok           INTEGER,
+            last_error        TEXT,
+            last_seen         INTEGER,
+            created_at        INTEGER NOT NULL,
+            updated_at        INTEGER NOT NULL
         );
         -- MCP 工具授权（v17）：key_id=0 为默认工具哨兵（所有 Key 自动拥有），>0 为某 Key 专属。
         CREATE TABLE IF NOT EXISTS mcp_tool_acl (
@@ -2137,6 +2156,68 @@ def mcp_server_health(sid: int, ok: bool, error: str = "") -> None:
     with _lock:
         _conn_get().execute(
             "UPDATE mcp_servers SET last_ok=?, last_error=?, last_seen=?, updated_at=? WHERE id=?",
+            (1 if ok else 0, error or None, int(time.time()), int(time.time()), sid))
+        _conn_get().commit()
+
+
+# ── A2A 中转后端 agent（v29）────────────────────────────────────────
+def a2a_agents_list() -> list[dict[str, Any]]:
+    rows = _conn_get().execute(
+        "SELECT id, name, base_url, description, capabilities_json, enabled, headers_json, "
+        "timeout_sec, last_ok, last_error, last_seen, created_at, updated_at "
+        "FROM a2a_agents ORDER BY id"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def a2a_agent_get(sid: int) -> dict[str, Any] | None:
+    r = _conn_get().execute("SELECT * FROM a2a_agents WHERE id=?", (sid,)).fetchone()
+    return dict(r) if r else None
+
+
+def a2a_agent_get_by_name(name: str) -> dict[str, Any] | None:
+    r = _conn_get().execute("SELECT * FROM a2a_agents WHERE name=?", (name.strip(),)).fetchone()
+    return dict(r) if r else None
+
+
+def a2a_agent_add(name: str, base_url: str, description: str = "",
+                  capabilities_json: str = "{}", headers_json: str = "{}",
+                  enabled: int = 1, timeout_sec: int = 30) -> dict[str, Any]:
+    now = int(time.time())
+    with _lock:
+        cur = _conn_get().execute(
+            "INSERT INTO a2a_agents(name, base_url, description, capabilities_json, headers_json, "
+            "enabled, timeout_sec, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (name.strip(), base_url.strip(), description or "", capabilities_json or "{}",
+             headers_json or "{}", enabled, timeout_sec, now, now))
+        _conn_get().commit()
+    return a2a_agent_get(cur.lastrowid)
+
+
+def a2a_agent_update(sid: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+    allowed = ("name", "base_url", "description", "capabilities_json", "headers_json", "enabled", "timeout_sec")
+    patch = {k: v for k, v in fields.items() if k in allowed}
+    if not patch:
+        return a2a_agent_get(sid)
+    patch["updated_at"] = int(time.time())
+    sets = ", ".join(f"{k}=?" for k in patch)
+    with _lock:
+        _conn_get().execute(f"UPDATE a2a_agents SET {sets} WHERE id=?", (*patch.values(), sid))
+        _conn_get().commit()
+    return a2a_agent_get(sid)
+
+
+def a2a_agent_delete(sid: int) -> bool:
+    with _lock:
+        cur = _conn_get().execute("DELETE FROM a2a_agents WHERE id=?", (sid,))
+        _conn_get().commit()
+    return cur.rowcount > 0
+
+
+def a2a_agent_health(sid: int, ok: bool, error: str = "") -> None:
+    with _lock:
+        _conn_get().execute(
+            "UPDATE a2a_agents SET last_ok=?, last_error=?, last_seen=?, updated_at=? WHERE id=?",
             (1 if ok else 0, error or None, int(time.time()), int(time.time()), sid))
         _conn_get().commit()
 
