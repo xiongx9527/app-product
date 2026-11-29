@@ -973,6 +973,18 @@ const I18N = {
     "sec.captchaHint": "开启后登录管理面板需输入图形验证码；多实例部署会自动通过 Redis 共享验证码，避免校验失败。",
     "sec.logDetailSwitch": "请求详情日志",
     "sec.logDetailHint": "开启后在日志里打印每次请求的方法/路径/请求头/query/body（敏感字段打码、超长截断、大于 64KB 的正文仅记大小），方便排障；关闭可显著降低日志量。",
+    "sec.sessionTtl": "会话有效期（天）",
+    "sec.sessionTtlHint": "管理后台登录会话的有效期，默认 7 天。修改后对新登录的会话生效；已在线的会话仍按原到期时间。",
+    "sec.dayUnit": " 天",
+    "sec.onlineUsers": "在线用户",
+    "sec.onlineHint": "当前处于登录状态的管理会话（未过期）。",
+    "sec.sessUser": "账号",
+    "sec.sessLogin": "登录时间",
+    "sec.sessExpire": "到期时间",
+    "sec.sessId": "会话标识",
+    "sec.sessMe": "当前登录",
+    "sec.revoke": "强制下线",
+    "sec.revokeConfirm": "确定强制下线该会话？该用户需要重新登录。",
     "access.hint": "账号与 API Key 管理在「模型配置 → 安全」页签内；本页管理 API Key 的限流策略与绑定。",
   },
   'en': {
@@ -1593,6 +1605,18 @@ const I18N = {
     "sec.captchaHint": "When on, logging into the admin panel requires a captcha. Multi-instance deployments share captchas via Redis automatically to avoid verification failures.",
     "sec.logDetailSwitch": "Request detail logs",
     "sec.logDetailHint": "When on, logs each request's method/path/headers/query/body (sensitive fields masked, long values truncated, bodies over 64KB record size only) for easier troubleshooting. Turn off to cut log volume.",
+    "sec.sessionTtl": "Session lifetime (days)",
+    "sec.sessionTtlHint": "Lifetime of admin login sessions, 7 days by default. Changes apply to newly created sessions; already-active sessions keep their original expiry.",
+    "sec.dayUnit": " days",
+    "sec.onlineUsers": "Online users",
+    "sec.onlineHint": "Currently logged-in admin sessions (not expired).",
+    "sec.sessUser": "Account",
+    "sec.sessLogin": "Login time",
+    "sec.sessExpire": "Expiry time",
+    "sec.sessId": "Session ID",
+    "sec.sessMe": "Current session",
+    "sec.revoke": "Force logout",
+    "sec.revokeConfirm": "Force log out this session? The user will need to log in again.",
     "access.hint": "User & API Key management lives under Model config → Security tab; this page manages rate-limit policies and Key bindings.",
   }
 };
@@ -1814,6 +1838,7 @@ function buildConfigCard(){
       </div>
       <div id="sec-sub-keys" hidden><div id="apiKeyManage" class="card"></div></div>
       <div id="sec-sub-users" hidden><div id="userManage"></div></div>
+      <div id="sec-sub-sessions" hidden><div id="sessionManage"></div></div>
     </div>
     <div id="c-embed" class="cfgpane" hidden>
       <div id="embedTableWrap" class="hint">${t('common.loadingX')}</div>
@@ -2234,6 +2259,8 @@ function wireConfig(){
     if(rlEl) patch.RATE_LIMIT_ENABLED=rlEl.value;
     const capEl=document.getElementById('cfg_ADMIN_CAPTCHA'); if(capEl) patch.ADMIN_CAPTCHA=capEl.value;
     const logdEl=document.getElementById('cfg_LOG_REQUEST_DETAIL'); if(logdEl) patch.LOG_REQUEST_DETAIL=logdEl.value;
+    const ttlEl=document.getElementById('cfg_ADMIN_SESSION_TTL_DAYS');
+    if(ttlEl) patch.ADMIN_SESSION_TTL_DAYS=String(Math.max(1,Math.min(3650,Number(ttlEl.value)||7)));
     // 请求大小限制（0 = 不限）：6 项统一在安全设置里配置
     ['MAX_LLM_TOKENS','MAX_ASR_MB','MAX_TTS_CHARS','MAX_OCR_MB','MAX_EMBED_TOKENS','MAX_RERANK_TOKENS'].forEach(k=>{
       const e=document.getElementById('cfg_'+k); if(e) patch[k]=String(Math.max(0,Number(e.value)||0));
@@ -2251,7 +2278,7 @@ function wireConfig(){
   const lb=document.getElementById('cfgSave_llm'); if(lb) lb.onclick=()=>saveLlmTable();
   const ab=document.getElementById('cfgSave_asr'); if(ab) ab.onclick=saveSttTable;
   const tb=document.getElementById('cfgSave_tts'); if(tb) tb.onclick=saveTtsTable;
-  // 安全 tab 的三个子 tab：安全配置 / API Key 管理 / 账号管理
+  // 配置卡内安全 tab 的三个子 tab（此区域已搬迁到各独立页，仅保留兼容）
   document.querySelectorAll('#secSubTabs .tab').forEach(t=>{
     t.onclick=()=>{
       document.querySelectorAll('#secSubTabs .tab').forEach(x=>x.classList.remove('active'));
@@ -2262,11 +2289,13 @@ function wireConfig(){
       if(sub==='users') loadUsers();
     };
   });
-  // 两个管理块（都在「安全」tab 内，仅 admin 会渲染到）
+  // 三个管理块（都在「安全」tab 内，仅 admin 会渲染到）
   const akm=document.getElementById('apiKeyManage');
   if(akm){ buildApiKeyManage(akm); loadApiKeys(); }
   const um=document.getElementById('userManage');
   if(um){ buildUserManage(um); loadUsers(); }
+  const sm=document.getElementById('sessionManage');
+  if(sm){ loadSessions(); }
 }
 
 // ── 上游池表格（按提供商分组；列：默认 | 提供商 | 地址 | API Key | 模型）──
@@ -3385,6 +3414,10 @@ function renderSecTable(){
       </select>
       <span class="hint-warn">${t('sec.logDetailHint')}</span>
     </div>
+    <div class="row"><label>${t('sec.sessionTtl')}</label>
+      <input id="cfg_ADMIN_SESSION_TTL_DAYS" type="number" min="1" max="3650" step="1" value="${Number(cfgOrig['ADMIN_SESSION_TTL_DAYS']||7)}" />
+      <span class="hint-warn">${t('sec.sessionTtlHint')}</span>
+    </div>
     <div class="row"><label>${t(CFG_LABEL['VOICE_IP_ALLOW'])}</label>
       <textarea id="cfg_VOICE_IP_ALLOW" rows="3" style="width:100%;box-sizing:border-box;font-family:monospace" placeholder="${t('sec.ipHint')}">${escapeHtml(ipVal)}</textarea>
     </div>
@@ -3760,7 +3793,18 @@ async function renderDashboard(){
         <div id="as-keys" class="as-pane"></div>
         <div id="as-rates" class="as-pane" hidden></div>
       </section>
-      <section class="page" data-page="security" hidden><div class="card"><h2>${t('nav.security')}</h2><div id="securityBody"></div></div></section>
+      <section class="page" data-page="security" hidden>
+        <div class="card">
+          <div class="tabs" id="secPageTabs" style="margin:4px 0 12px">
+            <button class="tab active" data-secpage="cfg">${t('sec.subConfig')}</button>
+            <button class="tab" data-secpage="sessions">${t('sec.onlineUsers')}</button>
+          </div>
+          <div id="securityBody">
+            <div id="secPageCfg"></div>
+            <div id="secPageSessions" hidden></div>
+          </div>
+        </div>
+      </section>
       <section class="page" data-page="mcp" hidden>
         <div class="subtabs" id="mcpSubTabs">
           <button class="tab active" data-mcptab="gateway">${t('mcp.tabGateway')}</button>
@@ -4060,10 +4104,24 @@ async function renderDashboard(){
     const accountPage=document.getElementById('accountPage'), asKeys=sections.access.querySelector('#as-keys');
     if(um && accountPage){ accountPage.appendChild(um); }
     if(akm && asKeys){ asKeys.appendChild(akm); }
-    // 安全配置（sec-sub-cfg）移到安全设置页
-    const secCfg=document.getElementById('sec-sub-cfg'), secBody=document.getElementById('securityBody');
-    if(secCfg && secBody){ secBody.appendChild(secCfg); }
+    // 安全设置页分两个 tab：安全配置 / 在线用户，分别落到对应 pane
+    const secCfg=document.getElementById('sec-sub-cfg'), secCfgBox=document.getElementById('secPageCfg');
+    if(secCfg && secCfgBox){ secCfgBox.appendChild(secCfg); }
+    const secSess=document.getElementById('sec-sub-sessions'), secSessBox=document.getElementById('secPageSessions');
+    if(secSess && secSessBox){ secSess.hidden=false; secSessBox.appendChild(secSess); }
     const cSec=document.getElementById('c-sec'); if(cSec) cSec.hidden=true;
+    // 安全设置页两个 tab 的切换
+    document.querySelectorAll('#secPageTabs .tab').forEach(btn=>{
+      btn.onclick=()=>{
+        document.querySelectorAll('#secPageTabs .tab').forEach(x=>x.classList.remove('active'));
+        btn.classList.add('active');
+        const sub=btn.dataset.secpage;
+        const cfgBox=document.getElementById('secPageCfg'), sessBox=document.getElementById('secPageSessions');
+        if(cfgBox) cfgBox.hidden=(sub!=='cfg');
+        if(sessBox) sessBox.hidden=(sub!=='sessions');
+        if(sub==='sessions') loadSessions();
+      };
+    });
   }
 
   if(isAdmin){ wireConfig(); loadConfig(); loadRatePolicies(); }
@@ -4855,6 +4913,30 @@ async function loadUsers(page){
   });
   renderPager('userPager', userPage, pages, all.length, p=>loadUsers(p));
   const add=document.getElementById('userAdd'); if(add) add.onclick=()=>userAddModal();
+}
+
+// 在线用户：列出当前未过期的管理会话，可强制下线（除自己）。
+async function loadSessions(){
+  const box=document.getElementById('sessionManage'); if(!box) return;
+  const r=await api('/admin/api/sessions');
+  if(!r.ok){ box.textContent=t('common.loadFailed'); return; }
+  const d=await r.json(), all=d.sessions||[];
+  box.innerHTML='<div class="card">'+
+    '<div class="hint" style="margin-bottom:10px">'+esc(t('sec.onlineHint'))+(d.ttl_days?(' · '+esc(t('sec.sessionTtl'))+': '+d.ttl_days+esc(t('sec.dayUnit'))):'')+'</div>'+
+    '<div class="row" style="margin-bottom:10px"><button id="sessionRefresh">'+esc(t('common.refresh'))+'</button></div>'+
+    '<table class="admin-table"><thead><tr><th>'+esc(t('sec.sessUser'))+'</th><th>'+esc(t('sec.sessLogin'))+'</th><th>'+esc(t('sec.sessExpire'))+'</th><th>'+esc(t('sec.sessId'))+'</th><th style="text-align:right">'+esc(t('common.action'))+'</th></tr></thead><tbody>'+
+    (all.length? all.map(s=>'<tr><td class="col-name">'+esc(s.username)+(s.is_me?' <span class="hint">'+esc(t('sec.sessMe'))+'</span>':'')+'</td><td>'+esc(isoLocal(s.created_at))+'</td><td>'+esc(isoLocal(s.expires_at))+'</td><td><code>'+esc(s.sid)+'</code></td><td class="col-actions">'+
+      (s.is_me? '<span class="hint">—</span>' : '<button class="sec danger" data-sid="'+esc(s.sid)+'" data-op="revoke">'+esc(t('sec.revoke'))+'</button>')+
+      '</td></tr>').join('') : '<tr><td colspan="5" class="hint">'+esc(t('rate.empty'))+'</td></tr>')+'</tbody></table></div>';
+  const rf=document.getElementById('sessionRefresh'); if(rf) rf.onclick=()=>loadSessions();
+  box.querySelectorAll('button[data-op="revoke"]').forEach(b=>{
+    b.onclick=async()=>{
+      if(!confirm(t('sec.revokeConfirm'))) return;
+      const rr=await api('/admin/api/sessions/revoke',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sid:b.dataset.sid})});
+      if(!rr.ok){ alert(fmtErr((await rr.json().catch(()=>({}))).detail)); return; }
+      loadSessions();
+    };
+  });
 }
 let _meCache=null;
 const RF_ICON_Y='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-3px"><path d="M20 6L9 17l-5-5"/></svg>';

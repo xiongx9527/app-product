@@ -132,7 +132,7 @@ MASKED_KEYS = {
 HIDDEN = "********"
 
 # ── 会话（落库到 voice_db.admin_sessions，重启 / 多实例都一致）──────
-SESSION_TTL = 3600 * 8  # 8 小时（仅用于 Cookie 有效期，实际过期由 DB 判断）
+SESSION_TTL = 3600 * 24 * 7  # 兜底默认 7 天；实际 Cookie 有效期取 voice_db.session_ttl_seconds()
 SESSION_COOKIE = "voice_admin_session"
 
 
@@ -247,7 +247,7 @@ def _mark_builtin(username: str) -> None:
 
 
 # ── 会话管理（落库，跨重启 / 多实例一致）──────────────────────────
-# 会话写入 voice_db.admin_sessions，重启代理也不会掉登录；多实例共享同一本地库时也一致。
+# 会话写入 online_store（Redis 优先 + 内存降级），重启不丢登录；voice_db.session_* 为兼容入口。
 def create_session(username: str) -> str:
     tok = secrets.token_urlsafe(32)
     voice_db.session_create(tok, username)
@@ -1043,7 +1043,7 @@ def register_admin_routes(
             httponly=True,
             samesite="lax",
             secure=(request.url.scheme == "https"),
-            max_age=SESSION_TTL,
+            max_age=voice_db.session_ttl_seconds(),
             path="/admin",
         )
         return resp

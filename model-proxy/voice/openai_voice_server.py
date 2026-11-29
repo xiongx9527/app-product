@@ -113,6 +113,7 @@ import admin_panel  # Web 管理面板（鉴权 + 配置编辑 + 启停 + 日志
 import voice_db  # 本地管理数据库（SQLite）：配置的真相源 + 事件 / 审计
 import voice_sync  # 远程数据库同步（Postgres）
 import config_store  # 统一配置接口：本地缓存 + 本地库 + 远程库的门面
+import online_store  # 管理会话：Redis 优先 + 内存降级，不落库（配了 Redis 重启不丢）
 import voice_correction_store  # ASR 纠错词表统一存储（SQLite/MySQL/PgSQL + Redis 缓存）
 import upstream_pool  # 上游地址池：多地址 + 账号池，健康探测 + 轮询
 import rate_store  # 限流门面：按 api-key 计数，内存/Redis 由配置决定
@@ -2646,9 +2647,30 @@ async def _asr_recognize(
     返回的是识别原文而非英文翻译（详见 translations 路由说明）。
     """
     if stt_provider == "builtin":
-        # 本地 SenseVoice 只认 WAV：直接交给它只会得到空文本，先挡掉非 WAV。
+        # 本地 SenseVoice 只认 WAV。网关上行会补 WAV 头，但通用 OpenAI 兼容客户端
+        # （如 dify 的 openai_api_compatible）可能直接发 MP3 等格式——有 ffmpeg 时
+        # 先转码成 16k 单声道 WAV，避免误报「只支持 WAV」导致第三方接入失败。
         if payload[:4] != b"RIFF" or payload[8:12] != b"WAVE":
-            raise ValueError("只支持 WAV 音频（网关上行会补 WAV 头）")
+            import shutil as _shutil
+            if _shutil.which("ffmpeg"):
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "ffmpeg", "-y", "-i", "pipe:0", "-f", "wav",
+                        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "pipe:1",
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    wav, _ = await proc.communicate(payload)
+                    if proc.returncode == 0 and wav[:4] == b"RIFF" and wav[8:12] == b"WAVE":
+                        payload = wav
+                    else:
+                        raise ValueError("只支持 WAV 音频（网关上行会补 WAV 头）")
+                except ValueError:
+                    raise
+                except Exception:
+                    raise ValueError("只支持 WAV 音频（网关上行会补 WAV 头）")
+            else:
+                raise ValueError("只支持 WAV 音频（网关上行会补 WAV 头）")
         text, duration, lang, speech_duration = await asyncio.to_thread(transcribe_sensevoice, payload, language)
         return text, duration, lang, speech_duration
     if stt_provider == "deepseek":
@@ -4794,6 +4816,8 @@ def main(argv=None) -> None:
     cache_disabled = correction_cache == "memory"
     cache_url = None if cache_disabled else redis_url
     store = config_store.configure(db_path, remote_dsn, cache_url)
+    # 管理会话存储：会话不落库，存 Redis（配了重启不丢）/ 内存兜底；鉴权直接查它。
+    _startup_log(f"[local-ai] 管理会话: {online_store.backend()}（不落库）", flush=True)
 
     # api-key 存量迁移（v10，仅一次）：把旧 VOICE_API_KEY 配置 + auto key 文件的明文
     # 哈希入库。之后鉴权一律查表，不再读 VOICE_API_KEY。迁移标记写入 config_kv 防重复。

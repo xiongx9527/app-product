@@ -78,6 +78,41 @@ def build_router() -> APIRouter:
         voice_db.append_audit(client, "admin_user_delete", f"user={username}")
         return {"ok": True}
 
+    # ── 在线会话管理（仅 admin）─────────────────────────────────────
+    @router.get("/admin/api/sessions", dependencies=[Depends(require_admin)])
+    def admin_sessions_list(request: Request):
+        """在线用户：列出未过期会话，并附带当前会话有效期（天）。
+
+        同时标注自带 cookie 对应的会话（prev 8 位），前端据此提示「当前登录」。
+        """
+        sessions = voice_db.session_list_active()
+        my_sid = ""
+        raw = request.cookies.get(ap.SESSION_COOKIE) or ""
+        if raw:
+            my_sid = raw[:8]
+        for s in sessions:
+            s["is_me"] = (s["sid"] == my_sid)
+        return {
+            "ok": True,
+            "sessions": sessions,
+            "ttl_days": round(voice_db.session_ttl_seconds() / 86400),
+        }
+
+    @router.post("/admin/api/sessions/revoke", dependencies=[Depends(require_admin)])
+    def admin_sessions_revoke(request: Request, body: dict[str, Any]):
+        """强制下线：按会话标识（token 前 8 位）使目标会话失效。"""
+        sid = str((body or {}).get("sid") or "").strip()
+        if len(sid) < 8:
+            raise HTTPException(status_code=400, detail="会话标识无效")
+        # 不允许踢掉自己，避免管理员把自己锁在门外。
+        raw = request.cookies.get(ap.SESSION_COOKIE) or ""
+        if raw and raw[:8] == sid:
+            raise HTTPException(status_code=400, detail="不能强制下线自己")
+        ok = voice_db.session_revoke(sid)
+        client = request.client.host if request.client else "unknown"
+        voice_db.append_audit(client, "admin_session_revoke", f"sid={sid},ok={ok}")
+        return {"ok": ok}
+
     # ── API Key 管理（仅 admin）─────────────────────────────────────
     @router.get("/admin/api/api-keys", dependencies=[Depends(require_admin)])
     def admin_api_keys_list():

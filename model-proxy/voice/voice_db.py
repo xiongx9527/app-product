@@ -87,8 +87,23 @@ def _conn_get() -> sqlite3.Connection:
     return c
 
 
-# 管理员会话有效期（秒），与 admin_panel.SESSION_TTL 保持一致。
-SESSION_TTL = 3600 * 8
+# 管理员会话默认有效期（秒）：配置 ADMIN_SESSION_TTL_DAYS（天）未设置时的兜底值。
+# 实际生效值以 session_ttl_seconds() 为准（运行时读配置，改完立即对新会话生效）。
+SESSION_TTL = 3600 * 24 * 7  # 默认 7 天
+
+
+def session_ttl_seconds() -> int:
+    """管理员会话有效期（秒）：从配置 ADMIN_SESSION_TTL_DAYS（天）读取，默认 7 天。
+
+    配置值为字符串，容错解析；限制 1~3650 天，避免误填 0 导致登录后立即失效
+    或超大值让会话表无限膨胀。
+    """
+    try:
+        days = int(float(get_config("ADMIN_SESSION_TTL_DAYS", "7") or "7"))
+    except (TypeError, ValueError):
+        days = 7
+    days = max(1, min(days, 3650))
+    return days * 86400
 
 # 当前 schema 版本；新增表 / 列时 +1，并在 SCHEMA_CHANGES 里登记这次变更。
 SCHEMA_VERSION = 28
@@ -643,44 +658,25 @@ def _migrate_admin_users() -> None:
         c.commit()
 
 
-# ── 管理员会话（落库）──────────────────────────────────────────────
-def session_create(token: str, username: str, ttl: int = SESSION_TTL) -> None:
+# ── 管理员会话（不落库：Redis 优先 + 内存降级）──────────────────────
+# 会话真相源在 online_store（配了 Redis 重启不丢；未配则进程内存）。
+# 本模块保留 session_* 作为兼容 wrapper，延迟 import 避免 config_store→voice_db 循环依赖。
+def session_create(token: str, username: str, ttl: int | None = None) -> None:
+    import online_store  # 延迟：online_store 依赖 config_store，后者依赖本模块
+    if ttl is None:
+        ttl = session_ttl_seconds()
     now = int(time.time())
-    with _lock:
-        cur = _conn_get()
-        # 顺手清掉过期会话，避免表无限增长。
-        cur.execute("DELETE FROM admin_sessions WHERE expires_at < ?", (now,))
-        cur.execute(
-            "INSERT INTO admin_sessions(token, username, created_at, expires_at) "
-            "VALUES(?,?,?,?)",
-            (token, username, now, now + ttl),
-        )
-        cur.commit()
+    online_store.create(token, username, now, now + ttl)
 
 
 def session_valid(token: str | None) -> bool:
-    if not token:
-        return False
-    now = int(time.time())
-    row = _conn_get().execute(
-        "SELECT expires_at FROM admin_sessions WHERE token=?", (token,)
-    ).fetchone()
-    if not row:
-        return False
-    if row["expires_at"] < now:
-        with _lock:
-            _conn_get().execute("DELETE FROM admin_sessions WHERE token=?", (token,))
-            _conn_get().commit()
-        return False
-    return True
+    import online_store
+    return online_store.get(token) is not None
 
 
 def session_destroy(token: str | None) -> None:
-    if not token:
-        return
-    with _lock:
-        _conn_get().execute("DELETE FROM admin_sessions WHERE token=?", (token,))
-        _conn_get().commit()
+    import online_store
+    online_store.remove(token)
 
 
 # ── 管理面板凭据（独立表，不进 config_kv / 远程同步）─────────────────
@@ -715,12 +711,33 @@ _ROLE_RANK = {r: i for i, r in enumerate(ROLES)}
 
 def session_username(token: str | None) -> str | None:
     """取会话对应的 username（鉴权用；调用方再校验账号 enabled/角色）。"""
-    if not token:
+    import online_store
+    rec = online_store.get(token)
+    return rec.get("username") if rec else None
+
+
+def session_meta(token: str | None) -> dict[str, Any] | None:
+    """取会话元数据（sid 前 8 位 / username / created_at / expires_at），供在线展示使用。"""
+    import online_store
+    rec = online_store.get(token)
+    if not rec:
         return None
-    row = _conn_get().execute(
-        "SELECT username FROM admin_sessions WHERE token=?", (token,)
-    ).fetchone()
-    return row["username"] if row else None
+    return {"sid": (token or "")[:8], "username": rec.get("username"),
+            "created_at": rec.get("created_at"), "expires_at": rec.get("expires_at")}
+
+
+def session_list_active() -> list[dict[str, Any]]:
+    """在线用户：列出所有未过期会话（含账号、登录时间、过期时间）。
+    只暴露 token 前 8 位作为标识，不泄露完整凭证。
+    """
+    import online_store
+    return online_store.list_active()
+
+
+def session_revoke(sid_prefix: str) -> bool:
+    """强制下线：按 token 前缀使会话失效。返回是否命中并删除了会话。"""
+    import online_store
+    return online_store.remove_by_sid(sid_prefix)
 
 
 def admin_user_get(username: str) -> dict[str, Any] | None:
@@ -790,9 +807,10 @@ def admin_user_delete(username: str) -> None:
             if n <= 1:
                 raise ValueError("不能删除最后一个启用的管理员")
         c.execute("DELETE FROM admin_users WHERE username=?", (username,))
-        c.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
         c.execute("DELETE FROM admin_grants WHERE username=?", (username,))
         c.commit()
+        import online_store  # 延迟；会话不落库，清在线状态
+        online_store.remove_by_username(username)
 
 
 def admin_user_set_role(username: str, role: str) -> None:
@@ -845,8 +863,8 @@ def admin_user_set_enabled(username: str, enabled: bool) -> None:
         c.commit()
         if not enabled:
             # 禁用即失效：清掉该账号所有会话，避免旧 token 继续访问数据接口。
-            c.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
-            c.commit()
+            import online_store  # 延迟；会话不落库
+            online_store.remove_by_username(username)
 
 
 def admin_user_reset_password(username: str, new_password: str) -> None:
@@ -865,8 +883,8 @@ def admin_user_reset_password(username: str, new_password: str) -> None:
             (new_password, int(time.time()), username),
         )
         c.commit()
-        c.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
-        c.commit()
+        import online_store  # 延迟；会话不落库，重置密码后旧会话失效
+        online_store.remove_by_username(username)
 
 
 def admin_user_change_password(username: str, old_password: str, new_password: str) -> bool:
@@ -884,8 +902,8 @@ def admin_user_change_password(username: str, old_password: str, new_password: s
             (new_password, int(time.time()), username),
         )
         c.commit()
-        c.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
-        c.commit()
+        import online_store  # 延迟；会话不落库，改密后其它会话失效
+        online_store.remove_by_username(username)
         return True
 
 

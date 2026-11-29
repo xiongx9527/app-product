@@ -44,8 +44,11 @@ services:
       IMAGE_NAME: app-product/model-proxy:local
       # 可选：不挂 docker.sock 时可手动指定 Docker 版本；留空则经 sock 自动读取
       DOCKER_VERSION: ${DOCKER_VERSION:-}
-      # 缓存/限流走 Redis（连不上自动降级到内存）：
-      REDIS_URL: redis://redis:6379/0
+      # 缓存/限流/在线会话走 Redis（连不上自动降级到内存）。
+      # 用容器名而非服务别名 redis：容器同时接入 dify_default 时，别名 redis 会被
+      # 解析到 dify 的 Redis（需认证，导致连不上）；容器名只在 model-proxy_default 解析，
+      # 指向自带 Redis（appendonly yes，重启不丢）。
+      REDIS_URL: redis://model-proxy-redis:6379/0
       # 纠错词表缓存：redis(走 Redis) | memory(不走缓存)，默认跟随 REDIS_URL
       CORRECTION_CACHE: ${CORRECTION_CACHE:-redis}
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
